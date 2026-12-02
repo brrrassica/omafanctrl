@@ -4,7 +4,7 @@ use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use adw::prelude::*;
-use omafanctrl_core::config::{Config, SmartMode};
+use omafanctrl_core::config::{Config, SmartLevel, SmartMode};
 use omafanctrl_core::dbus::State;
 use omafanctrl_core::ec::TEMP_MAX_C;
 use omafanctrl_core::engine::preferred_smart_slot;
@@ -39,6 +39,10 @@ pub struct CurvePage {
     levels_group: adw::PreferencesGroup,
     /// Rows currently added to `levels_group`, so they can be removed on rebuild.
     level_rows: RefCell<Vec<gtk::Widget>>,
+    /// The thresholds currently rendered in `level_rows`, so an unchanged
+    /// config echo can skip the rebuild instead of destroying the row the
+    /// user is editing.
+    rendered_levels: RefCell<Vec<SmartLevel>>,
     state: AppState,
     updating: Rc<Cell<bool>>,
 }
@@ -87,6 +91,7 @@ impl CurvePage {
             editor,
             levels_group,
             level_rows: RefCell::new(Vec::new()),
+            rendered_levels: RefCell::new(Vec::new()),
             state: state.clone(),
             updating,
         }
@@ -101,6 +106,12 @@ impl CurvePage {
     ///
     /// The displayed and edited curve is the slot the engine actually uses
     /// (`preferred_smart_slot` of `[General] Active`, falling back to slot 1).
+    ///
+    /// Echoes of the user's own edits round-trip through the daemon and land
+    /// here as `Update::Config`; rebuilding the threshold rows then would
+    /// destroy the very row being edited (focus, open dropdowns, in-progress
+    /// drags), so skip the rebuild when the thresholds are unchanged and
+    /// update the affected row in place otherwise.
     pub fn apply_config(&self, config: &Config) {
         let slot = target_slot(config);
         self.editor_group
@@ -111,8 +122,26 @@ impl CurvePage {
             .find(|mode| mode.slot == slot)
             .map(|mode| mode.levels.clone())
             .unwrap_or_default();
-        self.editor.set_levels(levels.clone());
 
+        if levels.is_empty() {
+            self.rebuild_levels(&levels);
+        } else if levels.len() == self.level_rows.borrow().len() {
+            // Same threshold count: refresh rows in place. Rows whose value
+            // did not change are left completely untouched, so focus and any
+            // in-progress interaction survive the echo.
+            self.sync_levels(&levels);
+        } else {
+            self.rebuild_levels(&levels);
+        }
+        self.editor.set_levels(levels);
+    }
+
+    /// Rebuild the threshold rows from scratch.
+    ///
+    /// This destroys and recreates every `SpinRow`, losing focus and any
+    /// in-progress interaction; only call it when the row count changed (or
+    /// on first fill), otherwise prefer [`Self::sync_levels`].
+    fn rebuild_levels(&self, levels: &[SmartLevel]) {
         for row in self.level_rows.borrow_mut().drain(..) {
             self.levels_group.remove(&row);
         }
@@ -163,6 +192,36 @@ impl CurvePage {
             self.levels_group.add(&row);
             self.level_rows.borrow_mut().push(row.upcast());
         }
+        *self.rendered_levels.borrow_mut() = levels.to_vec();
+    }
+
+    /// Update the existing threshold rows in place.
+    ///
+    /// Only rows whose threshold actually changed get a guarded `set_value`;
+    /// untouched rows keep their focus and in-progress entry state. Row
+    /// titles/subtitles stay valid because the fan level of a threshold only
+    /// changes through the curve editor, which pushes a full config that the
+    /// next echo re-renders here.
+    fn sync_levels(&self, levels: &[SmartLevel]) {
+        let previous = std::mem::take(&mut *self.rendered_levels.borrow_mut());
+        self.updating.set(true);
+        for ((row, level), previous_level) in
+            self.level_rows.borrow().iter().zip(levels).zip(&previous)
+        {
+            if previous_level == level {
+                continue;
+            }
+            let row = row
+                .clone()
+                .downcast::<adw::SpinRow>()
+                .expect("level rows are SpinRows");
+            row.set_subtitle(&format!("fan level {}", level.fan_level));
+            if (row.value() - f64::from(level.temperature)).abs() > f64::EPSILON {
+                row.set_value(f64::from(level.temperature));
+            }
+        }
+        self.updating.set(false);
+        *self.rendered_levels.borrow_mut() = levels.to_vec();
     }
 
     /// Apply a state snapshot (unused).
