@@ -153,6 +153,10 @@ fn render_tooltip(state: &State) -> String {
             }
         ),
     ];
+    if !state.persist_ok {
+        lines.push(String::new());
+        lines.push("Config: not persisted".to_string());
+    }
     if let Some(sensor) = state
         .temperatures
         .iter()
@@ -191,6 +195,7 @@ mod tests {
                 },
             ],
             config_path: "/etc/omafanctrl/TPFanControl.ini".to_string(),
+            persist_ok: true,
         }
     }
 

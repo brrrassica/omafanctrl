@@ -5,6 +5,30 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+
+- **Runtime persistence preserves the live config file's permissions.** The
+  atomic write used for `SetMode`, `SetHysteresis`, `SetManualLevel`, and the
+  thermal manual-exit now copies the existing file's permission bits onto the
+  temporary file before the rename, so an administrator's `chmod 600` (or a
+  group-writable setup) is no longer silently replaced by umask defaults. A
+  config created for the first time by the daemon is written owner-only
+  (`0600`). ([#105](https://github.com/brrrassica/omafanctrl/issues/105))
+- **Config persistence failures are surfaced instead of only logged.** The
+  daemon tracks the last persistence outcome in `State.persist_ok` (published
+  over D-Bus) and retries a failed persist on subsequent ticks, so a failed
+  write (read-only `/etc`, full disk) no longer silently reverts the user's
+  change after a restart. The bar module shows `Config: not persisted` while
+  the flag is clear.
+  ([#103](https://github.com/brrrassica/omafanctrl/issues/103))
+- **`ReloadConfig` reports parse/I-O failures to the caller.** The D-Bus
+  `reload_config` handler reads and validates the file synchronously (the same
+  pattern as `set_config`), so a broken config file returns an error to CLI/GUI
+  instead of being acknowledged and only warn-logged by the daemon.
+  ([#107](https://github.com/brrrassica/omafanctrl/issues/107))
+
 ## [1.1.7] - 2026-11-21
 
 ### Fixed
