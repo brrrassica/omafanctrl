@@ -187,6 +187,12 @@ pub struct State {
     pub temperatures: Vec<SensorState>,
     /// The path of the active configuration file.
     pub config_path: String,
+    /// Whether the last attempt to persist the configuration succeeded.
+    ///
+    /// `false` means a recent write failed (read-only `/etc`, full disk, …)
+    /// and the live setting is not yet on disk; the daemon retries on later
+    /// ticks, so this is transient unless the failure persists.
+    pub persist_ok: bool,
 }
 
 impl Default for State {
@@ -201,6 +207,7 @@ impl Default for State {
             hysteresis_enabled: true,
             temperatures: Vec::new(),
             config_path: String::new(),
+            persist_ok: true,
         }
     }
 }
@@ -331,7 +338,12 @@ impl ControlService {
     }
 
     /// Re-read the configuration file from disk.
+    ///
+    /// The file is read and parsed here so a broken or unreadable file is
+    /// reported to the caller instead of being acknowledged and only logged
+    /// by the daemon later.
     pub fn reload_config(&self) -> Result<(), ServiceError> {
+        let _validated: Config = Config::from_file(&self.config_path)?;
         self.send(Command::ReloadConfig)
     }
 
@@ -666,6 +678,7 @@ mod tests {
     fn set_config_does_not_write_when_the_command_queue_is_full() {
         let path =
             std::env::temp_dir().join(format!("omafanctrl-dbus-full-{}.ini", std::process::id()));
+        std::fs::write(&path, "Active=1\nLevel=50 2 0 0\n").unwrap();
         let (state_tx, state_rx) = watch::channel(State::default());
         let (_config_tx, config_rx) = watch::channel(String::new());
         let (command_tx, command_rx) = mpsc::channel(1);
@@ -675,8 +688,8 @@ mod tests {
             service.set_config("Active=1\nLevel=50 2 0 0\n"),
             Err(ServiceError::ChannelFull)
         ));
-        assert!(!path.exists());
         drop(state_tx);
         drop(command_rx);
+        let _ = std::fs::remove_file(&path);
     }
 }

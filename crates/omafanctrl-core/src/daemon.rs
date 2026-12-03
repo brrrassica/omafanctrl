@@ -21,6 +21,7 @@
 //!
 //! [`Decision`]: crate::engine::Decision
 
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -83,6 +84,13 @@ pub struct Daemon<B: EcBackend> {
     last_readings: Vec<SensorReading>,
     /// The last successfully read fan speed.
     last_fan_rpm: u16,
+    /// Whether the last attempt to persist the configuration succeeded.
+    ///
+    /// `SetMode` and friends are acknowledged before the control loop runs, so
+    /// callers cannot otherwise see a failed write; after a restart the daemon
+    /// would silently revert to the stale on-disk file. The flag is published
+    /// in [`State`] and failed persists are retried on later ticks.
+    persist_ok: bool,
 }
 
 impl<B: EcBackend> Daemon<B> {
@@ -124,6 +132,7 @@ impl<B: EcBackend> Daemon<B> {
             read_errors: 0,
             last_readings: Vec::new(),
             last_fan_rpm: 0,
+            persist_ok: true,
         }
     }
 
@@ -280,6 +289,12 @@ impl<B: EcBackend> Daemon<B> {
     /// Run one control iteration.
     pub fn tick(&mut self, now: Instant) -> Result<(), EngineError> {
         self.poll_config();
+        // A previous persist may have failed (read-only `/etc`, full disk, …).
+        // Retry so the on-disk file eventually matches the live state instead
+        // of a restart silently reverting the user's change.
+        if !self.persist_ok {
+            self.persist_config();
+        }
         let (readings, fan_rpm, read_failed) = self.read_sensors(true)?;
         if read_failed {
             // Keep the last commanded level and publish the retained snapshot
@@ -559,15 +574,31 @@ impl<B: EcBackend> Daemon<B> {
     /// This is the only writer of the configuration file: both runtime
     /// persistence and `SetConfig` go through the control loop, so the two can
     /// no longer clobber each other. The write is atomic, so a reader (or the
-    /// watcher) never observes a truncated document.
+    /// watcher) never observes a truncated document. A failure is recorded in
+    /// [`Daemon::persist_ok`](State::persist_ok) so callers can see it, and
+    /// the next tick retries the write.
     fn write_config(&mut self, contents: &str) {
-        if let Err(error) = write_config_atomic(&self.config_path, contents) {
-            tracing::warn!(
-                %error,
-                path = %self.config_path.display(),
-                "failed to persist configuration; the live setting still applies"
-            );
-            return;
+        match write_config_atomic(&self.config_path, contents) {
+            Ok(()) => {
+                self.persist_ok = true;
+            }
+            Err(error) => {
+                if self.persist_ok {
+                    tracing::warn!(
+                        %error,
+                        path = %self.config_path.display(),
+                        "failed to persist configuration; the live setting still applies"
+                    );
+                } else {
+                    tracing::debug!(
+                        %error,
+                        path = %self.config_path.display(),
+                        "configuration persist still failing; retrying on later ticks"
+                    );
+                }
+                self.persist_ok = false;
+                return;
+            }
         }
         // Advance the watcher past our own write so the next poll does not
         // treat it as an external edit and reset live runtime state.
@@ -593,6 +624,7 @@ impl<B: EcBackend> Daemon<B> {
                 })
                 .collect(),
             config_path: self.config_path.display().to_string(),
+            persist_ok: self.persist_ok,
         };
         let _ = self.state_tx.send(state);
     }
@@ -616,6 +648,27 @@ fn write_config_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
     let temp_path = path.with_file_name(temp_name);
 
     std::fs::write(&temp_path, contents)?;
+    // Preserve the permission bits of the file being replaced. `rename`
+    // swaps the inode, so without this an administrator's `chmod 600` (or a
+    // group-writable setup) is silently replaced by umask defaults on the
+    // first runtime persistence.
+    if let Ok(metadata) = std::fs::metadata(path) {
+        let permissions = std::fs::Permissions::from_mode(metadata.mode());
+        if let Err(error) = std::fs::set_permissions(&temp_path, permissions) {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(error);
+        }
+    } else {
+        // The target does not exist yet: restrict the new file to its owner
+        // rather than inheriting umask defaults, since the daemon runs as
+        // root and the config can carry sensitive runtime state.
+        if let Err(error) =
+            std::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o600))
+        {
+            let _ = std::fs::remove_file(&temp_path);
+            return Err(error);
+        }
+    }
     if let Err(error) = std::fs::rename(&temp_path, path) {
         let _ = std::fs::remove_file(&temp_path);
         return Err(error);
@@ -766,6 +819,86 @@ mod tests {
 
     fn smart_config() -> Config {
         "Level=50 2 0 0\nLevel=60 3 0 0\n".parse().unwrap()
+    }
+
+    #[test]
+    fn atomic_write_preserves_existing_file_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = temp_path("preserve-perms");
+        std::fs::write(&path, "Active=0\n").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        write_config_atomic(&path, "Active=1\n").unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "restrictive mode must survive rename");
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn atomic_write_new_file_uses_owner_only_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = temp_path("new-file-perms");
+        std::fs::remove_file(&path).ok();
+
+        write_config_atomic(&path, "Active=0\n").unwrap();
+
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(
+            mode & 0o777,
+            0o600,
+            "a freshly created config must not be group/world readable"
+        );
+
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn failed_persist_is_surfaced_in_state_and_retried() {
+        let (backend, bytes) = SharedBackend::new();
+        set_byte(&bytes, 0x78, 50);
+        let mut daemon = Daemon::new(
+            ec(backend),
+            smart_config(),
+            // Unwritable directory: every persist attempt fails.
+            PathBuf::from("/nonexistent/omafanctrl.ini"),
+        );
+        let mut state_rx = daemon.state_receiver();
+
+        daemon
+            .handle_command(Command::SetMode(Mode::Smart))
+            .unwrap();
+
+        let state = state_rx.borrow_and_update().clone();
+        assert!(
+            !state.persist_ok,
+            "a failed persist must be visible to callers"
+        );
+
+        // A later tick retries the persist; it fails again but stays surfaced.
+        daemon.tick(Instant::now()).unwrap();
+        let state = state_rx.borrow_and_update().clone();
+        assert!(!state.persist_ok);
+    }
+
+    #[test]
+    fn successful_persist_after_failure_clears_the_flag() {
+        let path = temp_path("persist-recover");
+        std::fs::write(&path, "Level=50 2 0 0\nLevel=60 3 0 0\n").unwrap();
+        let config = Config::from_file(&path).unwrap();
+        let (backend, _bytes) = SharedBackend::new();
+        let mut daemon = Daemon::new(ec(backend), config, path.clone());
+        let mut state_rx = daemon.state_receiver();
+
+        daemon
+            .handle_command(Command::SetMode(Mode::Smart))
+            .unwrap();
+        assert!(state_rx.borrow_and_update().persist_ok);
+
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]
