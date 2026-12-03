@@ -100,8 +100,10 @@ async fn main() -> Result<()> {
         daemon.config_receiver(),
     ));
 
-    // Run the control loop. Dropping the daemon (when this task ends) reverts
-    // the fan to BIOS auto control.
+    // Run the control loop. On every exit path `run` hands the fan back to
+    // BIOS auto control via the watchdog; the clean-shutdown revert runs on
+    // Tokio's blocking pool, and the armed `Watchdog` drop is the panic/kill
+    // safety net.
     // `None` means "use `[General] Cycle`", re-read from the live config by the
     // control loop on every iteration so config reloads take effect.
     let interval = args

@@ -79,6 +79,15 @@ pub struct Daemon<B: EcBackend> {
     /// failing every cycle. Telemetry failures are logged and surfaced through
     /// the last-known-good snapshot instead.
     read_errors: u32,
+    /// Consecutive *control* iterations whose EC write failed.
+    ///
+    /// A single transient write failure must not abort the control loop: the
+    /// engine state is left untouched and the decision is retried on the next
+    /// tick (the rate limiter spaces out the retries). A permanently broken
+    /// EC must still exit so the watchdog can revert the fan, so the streak
+    /// is bounded by the same `MaxReadErrors` budget as the read path.
+    /// `RateLimited` is normal backpressure and never counts.
+    write_errors: u32,
     /// The last successfully read sensor bank, used to fill in sensors whose
     /// read failed on the current iteration.
     last_readings: Vec<SensorReading>,
@@ -130,6 +139,7 @@ impl<B: EcBackend> Daemon<B> {
             config_path,
             telemetry_interval: TELEMETRY_INTERVAL,
             read_errors: 0,
+            write_errors: 0,
             last_readings: Vec::new(),
             last_fan_rpm: 0,
             persist_ok: true,
@@ -321,17 +331,7 @@ impl<B: EcBackend> Daemon<B> {
                 // The engine was left in a state where `decide()` would return
                 // `Hold` (BIOS desired, no current level), so apply BIOS auto
                 // explicitly to guarantee the fan is handed back to firmware.
-                match apply_decision(self.watchdog.ec_mut(), Decision::BiosAuto) {
-                    Ok(()) => self.engine.commit(Decision::BiosAuto, now),
-                    Err(EcError::RateLimited { retry_after }) => {
-                        tracing::debug!(
-                            ?retry_after,
-                            "EC write rate-limited while falling back to BIOS auto; \
-                             retrying on the next tick"
-                        );
-                    }
-                    Err(error) => return Err(error.into()),
-                }
+                self.apply_decision_tolerant(Decision::BiosAuto, now)?;
             } else {
                 self.config.general.active = self.engine.active_smart_profile();
             }
@@ -339,8 +339,33 @@ impl<B: EcBackend> Daemon<B> {
             let _ = self.config_tx.send(self.config.to_ini());
         }
         let decision = self.engine.decide(&readings, now);
+        self.apply_decision_tolerant(decision, now)?;
+        self.publish_state(&readings, fan_rpm);
+        Ok(())
+    }
+
+    /// Apply a [`Decision`] to the EC, retrying transient write failures.
+    ///
+    /// A failed EC write leaves the engine state untouched, so the decision is
+    /// re-applied on the next control tick; the rate limiter spaces out the
+    /// retries (`min_write_interval` is advanced even by a failed apply, see
+    /// `Ec::apply_fan_control`). Only a persistently broken EC justifies
+    /// exiting the loop: consecutive failed writes count toward the same
+    /// `MaxReadErrors` budget as reads, so the daemon eventually aborts (and
+    /// the watchdog reverts the fan) instead of spinning forever.
+    /// `RateLimited` is normal backpressure and never counts toward the
+    /// budget.
+    fn apply_decision_tolerant(
+        &mut self,
+        decision: Decision,
+        now: Instant,
+    ) -> Result<(), EngineError> {
         match apply_decision(self.watchdog.ec_mut(), decision) {
-            Ok(()) => self.engine.commit(decision, now),
+            Ok(()) => {
+                self.write_errors = 0;
+                self.engine.commit(decision, now);
+                Ok(())
+            }
             Err(EcError::RateLimited { retry_after }) => {
                 // Leave the engine state untouched so the change is retried on
                 // the next tick rather than being silently dropped.
@@ -348,11 +373,23 @@ impl<B: EcBackend> Daemon<B> {
                     ?retry_after,
                     "EC write rate-limited; retrying on the next tick"
                 );
+                Ok(())
             }
-            Err(error) => return Err(error.into()),
+            Err(error) => {
+                self.write_errors = self.write_errors.saturating_add(1);
+                if self.write_errors > self.config.general.max_read_errors {
+                    return Err(error.into());
+                }
+                tracing::warn!(
+                    %error,
+                    consecutive = self.write_errors,
+                    budget = self.config.general.max_read_errors,
+                    "EC write failed; leaving the decision un-committed and \
+                     retrying on the next tick"
+                );
+                Ok(())
+            }
         }
-        self.publish_state(&readings, fan_rpm);
-        Ok(())
     }
 
     /// Sample the sensors and publish a state snapshot without evaluating
@@ -507,6 +544,23 @@ impl<B: EcBackend> Daemon<B> {
                 LoopEvent::Command(None) => break,
             }
         }
+        // Clean exit: hand the fan back to the firmware explicitly instead of
+        // relying on the watchdog's `Drop`. The revert performs blocking EC
+        // I/O (register writes plus verify sleeps), which must not run on an
+        // async worker. Disarm only after a successful revert: if it failed,
+        // the watchdog stays armed and its `Drop` — which still runs inside
+        // this `spawn_blocking` closure — retries as the panic/kill safety
+        // net.
+        tokio::task::spawn_blocking(move || match self.watchdog.revert() {
+            Ok(()) => self.watchdog.disarm(),
+            Err(error) => tracing::warn!(
+                %error,
+                "failed to revert the fan to BIOS auto on shutdown; \
+                 the watchdog drop will retry"
+            ),
+        })
+        .await
+        .map_err(|_| EngineError::Panicked)?;
         Ok(())
     }
 
@@ -742,12 +796,14 @@ mod tests {
     }
 
     /// A backend that can inject read failures for selected offsets or for
-    /// every read, leaving writes untouched.
+    /// every read, and a countdown of write failures. Reads and writes fail
+    /// independently so write-retry tests do not disturb the read budget.
     #[derive(Clone)]
     struct FlakyBackend {
         inner: SharedBackend,
         failing_offsets: Arc<Mutex<Vec<usize>>>,
         fail_all: Arc<AtomicU32>,
+        fail_writes: Arc<AtomicU32>,
     }
 
     impl FlakyBackend {
@@ -756,6 +812,7 @@ mod tests {
                 inner,
                 failing_offsets: Arc::new(Mutex::new(Vec::new())),
                 fail_all: Arc::new(AtomicU32::new(0)),
+                fail_writes: Arc::new(AtomicU32::new(0)),
             }
         }
 
@@ -779,6 +836,10 @@ mod tests {
         }
 
         fn write_byte(&mut self, offset: usize, value: u8) -> Result<(), EcError> {
+            if self.fail_writes.load(Ordering::Relaxed) > 0 {
+                self.fail_writes.fetch_sub(1, Ordering::Relaxed);
+                return Err(injected_write_error());
+            }
             self.inner.write_byte(offset, value)
         }
 
@@ -791,6 +852,13 @@ mod tests {
         EcError::Io {
             path: PathBuf::from("/dev/null"),
             source: std::io::Error::other("injected read error"),
+        }
+    }
+
+    fn injected_write_error() -> EcError {
+        EcError::Io {
+            path: PathBuf::from("/dev/null"),
+            source: std::io::Error::other("injected write error"),
         }
     }
 
@@ -1498,6 +1566,73 @@ mod tests {
     }
 
     #[test]
+    fn daemon_retries_transient_write_failure_on_the_next_tick() {
+        let (backend, bytes) = SharedBackend::new();
+        set_byte(&bytes, 0x78, 60);
+        set_byte(&bytes, REG_FAN_RPM_LOW, 0x3C);
+        set_byte(&bytes, REG_FAN_RPM_HIGH, 0x0F);
+        let backend = FlakyBackend::new(backend);
+        let fail_writes = Arc::clone(&backend.fail_writes);
+        let mut daemon = Daemon::new(
+            ec(backend),
+            smart_config(),
+            PathBuf::from("/nonexistent/omafanctrl.ini"),
+        );
+        let mut policy = daemon.engine().policy().clone();
+        policy.min_dwell = Duration::ZERO;
+        daemon.engine.set_policy(policy);
+        let mut state_rx = daemon.state_receiver();
+
+        // Prime with a healthy iteration commanding level 3.
+        daemon.tick(Instant::now()).unwrap();
+        assert_eq!(control_register(&bytes), 3);
+        assert_eq!(daemon.write_errors, 0);
+
+        // Cool below the first threshold so the next decision is level 2, and
+        // inject exactly one failed EC write. The tick must not abort: the
+        // decision stays un-committed and the fan keeps its previous level.
+        set_byte(&bytes, 0x78, 40);
+        fail_writes.store(1, Ordering::Relaxed);
+        daemon.tick(Instant::now()).unwrap();
+        assert_eq!(daemon.write_errors, 1);
+        assert_eq!(control_register(&bytes), 3);
+
+        // The next tick retries the un-committed decision and succeeds,
+        // clearing the streak.
+        daemon.tick(Instant::now()).unwrap();
+        assert_eq!(daemon.write_errors, 0);
+        assert_eq!(control_register(&bytes), 2);
+        assert_eq!(state_rx.borrow_and_update().current_level, 2);
+    }
+
+    #[test]
+    fn daemon_tolerates_max_write_errors_before_failing() {
+        let (backend, bytes) = SharedBackend::new();
+        set_byte(&bytes, 0x78, 60);
+        set_byte(&bytes, REG_FAN_RPM_LOW, 0x3C);
+        set_byte(&bytes, REG_FAN_RPM_HIGH, 0x0F);
+        let backend = FlakyBackend::new(backend);
+        let fail_writes = Arc::clone(&backend.fail_writes);
+        let mut config = smart_config();
+        config.general.max_read_errors = 2;
+        let mut daemon = Daemon::new(
+            ec(backend),
+            config,
+            PathBuf::from("/nonexistent/omafanctrl.ini"),
+        );
+        fail_writes.store(u32::MAX, Ordering::Relaxed);
+
+        // Two consecutive failed writes are tolerated (the decision is
+        // retried on the next tick), then the daemon reports an error so the
+        // watchdog can take over, mirroring `MaxReadErrors`.
+        assert!(daemon.tick(Instant::now()).is_ok());
+        assert!(daemon.tick(Instant::now()).is_ok());
+        assert!(daemon.tick(Instant::now()).is_err());
+        // The fan keeps its last committed level while the EC is failing.
+        assert_eq!(control_register(&bytes), 0);
+    }
+
+    #[test]
     fn daemon_counts_stuck_implausible_sensor_toward_max_read_errors() {
         let (backend, bytes) = SharedBackend::new();
         set_byte(&bytes, 0x78, 60);
@@ -1792,6 +1927,10 @@ mod tests {
 
         shutdown_tx.send(true).unwrap();
         loop_task.await.unwrap().unwrap();
+        // The clean shutdown must hand the fan back to BIOS auto from the
+        // blocking pool (the armed watchdog `Drop` is only the panic/kill
+        // safety net).
+        assert_eq!(control_register(&bytes), FAN_BIOS_AUTO);
         std::fs::remove_file(&path).ok();
     }
 }
