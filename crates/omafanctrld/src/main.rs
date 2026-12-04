@@ -69,7 +69,8 @@ async fn main() -> Result<()> {
 
     // Startup file and EC access are synchronous (config read/parse plus a
     // slow, contended EC open). Run them on the blocking pool so the async
-    // runtime is never stalled by storage or EC latency.
+    // runtime is never stalled by storage or EC latency. Daemon construction
+    // also reads the config file to prime the watcher, so it runs here too.
     let config = tokio::task::spawn_blocking({
         let path = args.config.clone();
         move || load_config(&path)
@@ -82,8 +83,13 @@ async fn main() -> Result<()> {
         .context("failed to open the EC; is `ec_sys write_support=1` loaded?")?;
     let ec = Ec::new(backend);
 
-    let daemon = Daemon::new(ec, config, args.config.clone())
-        .with_telemetry_interval(Duration::from_millis(args.telemetry_interval_ms.max(1)));
+    let daemon = tokio::task::spawn_blocking({
+        let config_path = args.config.clone();
+        move || Daemon::new(ec, config, config_path)
+    })
+    .await
+    .context("daemon construction task panicked")?
+    .with_telemetry_interval(Duration::from_millis(args.telemetry_interval_ms.max(1)));
     let control = Control::new(daemon.control_service());
 
     let connection = dbus::serve(control)
