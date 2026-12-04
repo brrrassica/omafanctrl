@@ -34,7 +34,10 @@ pub enum Update {
     State(State),
     /// The current configuration as `.ini` text.
     Config(String),
-    /// The daemon could not be reached or returned an error.
+    /// The daemon could not be reached at all (bus, proxy, signal
+    /// subscription, or state/config poll failures).
+    Unavailable(String),
+    /// An operation failed while the daemon is otherwise reachable.
     Error(String),
 }
 
@@ -67,7 +70,7 @@ pub fn spawn() -> ClientHandle {
             {
                 Ok(runtime) => runtime,
                 Err(error) => {
-                    let _ = update_tx.send_blocking(Update::Error(format!(
+                    let _ = update_tx.send_blocking(Update::Unavailable(format!(
                         "failed to start the async runtime: {error}"
                     )));
                     return;
@@ -88,7 +91,7 @@ async fn run(updates: Sender<Update>, commands: Receiver<Command>) {
         Ok(connection) => connection,
         Err(error) => {
             let _ = updates
-                .send(Update::Error(format!(
+                .send(Update::Unavailable(format!(
                     "failed to connect to the system bus: {error}"
                 )))
                 .await;
@@ -99,7 +102,7 @@ async fn run(updates: Sender<Update>, commands: Receiver<Command>) {
         Ok(proxy) => proxy,
         Err(error) => {
             let _ = updates
-                .send(Update::Error(format!(
+                .send(Update::Unavailable(format!(
                     "the omafanctrl daemon is not available: {error}"
                 )))
                 .await;
@@ -111,7 +114,7 @@ async fn run(updates: Sender<Update>, commands: Receiver<Command>) {
         Ok(signals) => signals,
         Err(error) => {
             let _ = updates
-                .send(Update::Error(format!(
+                .send(Update::Unavailable(format!(
                     "failed to subscribe to StateChanged: {error}"
                 )))
                 .await;
@@ -122,7 +125,7 @@ async fn run(updates: Sender<Update>, commands: Receiver<Command>) {
         Ok(signals) => signals,
         Err(error) => {
             let _ = updates
-                .send(Update::Error(format!(
+                .send(Update::Unavailable(format!(
                     "failed to subscribe to ConfigChanged: {error}"
                 )))
                 .await;
@@ -182,7 +185,7 @@ async fn refresh_state(proxy: &zbus::Proxy<'_>, updates: &Sender<Update>) {
         }
         Err(error) => {
             let _ = updates
-                .send(Update::Error(format!(
+                .send(Update::Unavailable(format!(
                     "failed to read the daemon state: {error}"
                 )))
                 .await;
@@ -198,7 +201,7 @@ async fn refresh_config(proxy: &zbus::Proxy<'_>, updates: &Sender<Update>) {
         }
         Err(error) => {
             let _ = updates
-                .send(Update::Error(format!(
+                .send(Update::Unavailable(format!(
                     "failed to read the configuration: {error}"
                 )))
                 .await;

@@ -205,7 +205,17 @@ fn build_ui(app: &adw::Application) {
                         state_for_updates.toast(&format!("invalid configuration: {error}"));
                     }
                 },
+                // A command failed while the daemon is otherwise reachable
+                // (denied authorization, busy command queue, malformed
+                // signal). Surface it as a toast without hijacking the page
+                // the user is on.
                 Update::Error(message) => {
+                    state_for_updates.toast(&message);
+                }
+                // The daemon could not be reached at all; show the dedicated
+                // status page. The next successful state or config update
+                // returns to the dashboard.
+                Update::Unavailable(message) => {
                     stack_for_updates.set_visible_child_name("error");
                     state_for_updates.toast(&message);
                 }
