@@ -9,6 +9,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Transient EC write failures are retried instead of aborting the daemon.**
+  A single failed EC write/handshake in a control iteration no longer exits
+  the daemon process: like `RateLimited` backpressure, the failure is logged
+  at `warn`, the engine state stays untouched, and the un-committed decision
+  is re-applied on the next control tick (the rate limiter spaces out the
+  retries). Consecutive failed writes count toward the same `MaxReadErrors`
+  budget as reads, so a permanently broken EC still aborts the loop — letting
+  the watchdog revert the fan — instead of spinning forever.
+  ([#111](https://github.com/brrrassica/omafanctrl/issues/111))
+- **The clean-shutdown BIOS revert no longer blocks a Tokio worker.** When the
+  control loop ends cleanly (shutdown signal or command-channel close), the
+  daemon now performs the final BIOS-auto revert explicitly on the blocking
+  pool inside `Daemon::run` and disarms the watchdog on success, instead of
+  letting the armed `Watchdog` drop (blocking EC file I/O plus verify sleeps)
+  run on the async task. `Watchdog::drop` remains the panic/kill safety net
+  and still retries if the explicit revert failed.
+  ([#104](https://github.com/brrrassica/omafanctrl/issues/104))
 - **Runtime persistence preserves the live config file's permissions.** The
   atomic write used for `SetMode`, `SetHysteresis`, `SetManualLevel`, and the
   thermal manual-exit now copies the existing file's permission bits onto the
