@@ -84,7 +84,8 @@ pub fn probe_with_acpi<B: EcBackend>(
         .iter()
         .filter_map(|&offset| {
             let celsius = window[usize::from(offset)];
-            (celsius <= TEMP_MAX_C).then_some(TemperatureReading { offset, celsius })
+            // `0` marks an unavailable sensor, not a real 0 °C temperature.
+            (celsius > 0 && celsius <= TEMP_MAX_C).then_some(TemperatureReading { offset, celsius })
         })
         .collect();
     Ok(ProbeReport {
@@ -261,6 +262,27 @@ mod tests {
                 .any(|reading| reading.offset == 0x79)
         );
         assert_eq!(report.fan_control_description(), "manual level 3");
+    }
+
+    #[test]
+    fn skips_unavailable_sensor_sentinel() {
+        let mut backend = MockBackend::default();
+        backend.bytes[0x78] = 45;
+        // `0x00` marks an unavailable sensor, not a real 0 °C temperature; it
+        // must not appear in the report as an active 0 °C sensor.
+        backend.bytes[0x79] = 0;
+        let mut ec = Ec::new(backend);
+        let report = probe(&mut ec).unwrap();
+        assert!(report.temperatures.contains(&TemperatureReading {
+            offset: 0x78,
+            celsius: 45
+        }));
+        assert!(
+            !report
+                .temperatures
+                .iter()
+                .any(|reading| reading.offset == 0x79)
+        );
     }
 
     #[test]

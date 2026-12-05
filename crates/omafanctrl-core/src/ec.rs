@@ -37,7 +37,8 @@
 //!   [`WRITABLE_REGISTERS`]).
 //! - Fan changes use the TPFanCtrl2 fan-switch handshake and are verified by
 //!   reading the control register back.
-//! - Temperature readings above [`TEMP_MAX_C`] are rejected.
+//! - Temperature readings of `0` (the unavailable-sensor sentinel, see
+//!   [`Ec::read_temperature`]) or above [`TEMP_MAX_C`] are rejected.
 //! - Manual fan levels are validated against [`FAN_LEVEL_MIN`]..=[`FAN_LEVEL_MAX`].
 //! - Writes are rate-limited to at most one per [`DEFAULT_MIN_WRITE_INTERVAL`],
 //!   except for the safety-critical [`Ec::set_fan_auto`] revert.
@@ -209,6 +210,12 @@ pub enum EcError {
         /// The implausible value.
         value: u8,
     },
+
+    /// A full sensor sweep produced no usable temperature reading: every
+    /// requested offset read the unavailable `0` sentinel or an implausible
+    /// value. Treated as a failed read so `MaxReadErrors` can trip.
+    #[error("no temperature sensor returned a usable reading")]
+    NoUsableSensors,
 
     /// A temperature sensor that had returned plausible readings stopped doing
     /// so (it now returns the unavailable `0` or an implausible value), so
@@ -443,9 +450,13 @@ impl<B: EcBackend> Ec<B> {
     }
 
     /// Read a single temperature sensor, rejecting implausible values.
+    ///
+    /// A register reading of `0` is the *unavailable sensor* sentinel (see
+    /// `docs/modes.md` and TPFanCtrl2), not a real 0 °C temperature, so it is
+    /// rejected like an implausible value.
     pub fn read_temperature(&mut self, offset: u8) -> Result<u8, EcError> {
         let value = self.read_byte(offset)?;
-        if value > TEMP_MAX_C {
+        if value == 0 || value > TEMP_MAX_C {
             return Err(EcError::TemperatureOutOfRange { offset, value });
         }
         Ok(value)
@@ -454,7 +465,9 @@ impl<B: EcBackend> Ec<B> {
     /// Read several temperature sensors, skipping implausible values.
     ///
     /// Unlike [`Ec::read_temperature`], a single bad sensor does not fail the
-    /// whole batch; it is simply omitted from the result.
+    /// whole batch; it is simply omitted from the result. A register reading
+    /// of `0` is the *unavailable sensor* sentinel (see `docs/modes.md` and
+    /// TPFanCtrl2), not a real 0 °C temperature, so it is omitted as well.
     pub fn read_temperatures(
         &mut self,
         offsets: &[u8],
@@ -462,7 +475,7 @@ impl<B: EcBackend> Ec<B> {
         let mut readings = Vec::with_capacity(offsets.len());
         for &offset in offsets {
             let value = self.read_byte(offset)?;
-            if value <= TEMP_MAX_C {
+            if value > 0 && value <= TEMP_MAX_C {
                 readings.push(TemperatureReading {
                     offset,
                     celsius: value,
@@ -693,6 +706,36 @@ mod tests {
                     celsius: 60
                 },
             ]
+        );
+    }
+
+    #[test]
+    fn rejects_unavailable_sensor_sentinel() {
+        let mut ec = ec();
+        ec.backend.bytes[0x78] = 0;
+        let error = ec.read_temperature(0x78).unwrap_err();
+        assert!(matches!(
+            error,
+            EcError::TemperatureOutOfRange {
+                offset: 0x78,
+                value: 0
+            }
+        ));
+    }
+
+    #[test]
+    fn skips_unavailable_sensor_sentinel_in_batch() {
+        let mut ec = ec();
+        ec.backend.bytes[0x78] = 0;
+        ec.backend.bytes[0x79] = 45;
+        ec.backend.bytes[0x7A] = 0;
+        let readings = ec.read_temperatures(&[0x78, 0x79, 0x7A]).unwrap();
+        assert_eq!(
+            readings,
+            vec![TemperatureReading {
+                offset: 0x79,
+                celsius: 45
+            }]
         );
     }
 

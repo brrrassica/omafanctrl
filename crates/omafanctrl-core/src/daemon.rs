@@ -1055,6 +1055,7 @@ mod tests {
     #[test]
     fn daemon_applies_configured_manual_level_at_startup() {
         let (backend, bytes) = SharedBackend::new();
+        set_byte(&bytes, 0x78, 60);
         let config: Config = "Active=3\nManFanSpeed=5\nLevel=50 2 0 0\nLevel=60 3 0 0\n"
             .parse()
             .unwrap();
@@ -1076,6 +1077,9 @@ mod tests {
         let path = temp_path("manual-reload");
         std::fs::write(&path, "Level=50 2 0 0\nLevel=60 3 0 0\n").unwrap();
         let (backend, bytes) = SharedBackend::new();
+        set_byte(&bytes, 0x78, 60);
+        set_byte(&bytes, REG_FAN_RPM_LOW, 0x3C);
+        set_byte(&bytes, REG_FAN_RPM_HIGH, 0x0F);
         let config = Config::from_file(&path).unwrap();
         let mut daemon = Daemon::new(ec(backend), config, path.clone());
 
@@ -1101,6 +1105,7 @@ mod tests {
     #[test]
     fn daemon_applies_manual_level() {
         let (backend, bytes) = SharedBackend::new();
+        set_byte(&bytes, 0x78, 60);
         set_byte(&bytes, REG_FAN_RPM_LOW, 0x3C);
         set_byte(&bytes, REG_FAN_RPM_HIGH, 0x0F);
         let mut daemon = Daemon::new(
