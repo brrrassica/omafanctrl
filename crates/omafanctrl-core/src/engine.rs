@@ -177,13 +177,19 @@ pub fn sensor_sequence(offset: u8) -> u8 {
 ///
 /// Returns the readings and an error describing why an offset could not be
 /// refreshed: a genuine EC read failure, or — for an offset that previously
-/// produced a plausible reading (see `prev_readings`) — a
-/// [`EcError::SensorUnplausible`] marker when it now returns `0` or an
-/// implausible value. The error is surfaced so the caller can treat the
-/// iteration as failed instead of silently acting on stale cached data.
-/// An offset that has never been plausible (for example an unpopulated
-/// register reading `0`) stays excluded without an error, matching
-/// TPFanCtrl2.
+/// produced a plausible reading (see `prev_readings`) — an error when it now
+/// returns the `0` sentinel or an implausible value
+/// ([`EcError::SensorUnplausible`] / [`EcError::TemperatureOutOfRange`]). The
+/// error is surfaced so the caller can treat the iteration as failed instead
+/// of silently acting on stale cached data. An offset that has never been
+/// plausible (for example an unpopulated register reading `0`) stays excluded
+/// without an error, matching TPFanCtrl2.
+///
+/// If a full sweep yields no usable temperature at all — every offset reads
+/// the `0` sentinel or an implausible value — that is returned as
+/// [`EcError::NoUsableSensors`] so the caller counts the iteration as failed
+/// and `MaxReadErrors` can trip instead of the engine acting on a 0 °C
+/// fallback indefinitely.
 pub fn read_sensor_readings<B: EcBackend>(
     ec: &mut Ec<B>,
     offsets: &[u8],
@@ -193,14 +199,14 @@ pub fn read_sensor_readings<B: EcBackend>(
     let mut last_error = None;
     for &offset in offsets {
         // `0` marks an unavailable sensor in TPFanCtrl2, so it is not a
-        // real temperature and is excluded from published telemetry. But a
-        // sensor that *was* plausible and now reads `0` (or an implausible
-        // value) can no longer be refreshed: report it so the caller counts
-        // the iteration as failed instead of backfilling the cache forever
-        // and hiding a stuck sensor from `MaxReadErrors`.
+        // real temperature: [`Ec::read_temperature`] rejects it as out of
+        // range. But a sensor that *was* plausible and now reads `0` (or an
+        // implausible value) can no longer be refreshed: report it so the
+        // caller counts the iteration as failed instead of backfilling the
+        // cache forever and hiding a stuck sensor from `MaxReadErrors`.
         let was_plausible = prev_readings.iter().any(|r| r.offset == offset);
         match ec.read_temperature(offset) {
-            Ok(celsius) if celsius > 0 => {
+            Ok(celsius) => {
                 let name = default_sensor_name(offset)
                     .map(str::to_string)
                     .unwrap_or_else(|| format!("x{offset:02x}"));
@@ -210,8 +216,11 @@ pub fn read_sensor_readings<B: EcBackend>(
                     celsius,
                 });
             }
-            Ok(_) => {
+            Err(EcError::TemperatureOutOfRange { offset, value: 0 }) => {
                 if was_plausible {
+                    // A previously plausible sensor now reading the `0`
+                    // sentinel is the same "can no longer be refreshed"
+                    // condition as any other implausible value.
                     last_error = Some(EcError::SensorUnplausible { offset });
                 }
             }
@@ -227,7 +236,11 @@ pub fn read_sensor_readings<B: EcBackend>(
         if let Some(error) = last_error {
             Err(error)
         } else {
-            Ok((readings, None))
+            // A full sweep with zero usable temperatures (every known sensor
+            // reads the `0` sentinel or an implausible value) is a failed
+            // read, not a success: otherwise `MaxReadErrors` would never
+            // trip and Smart mode would act on the 0 °C fallback forever.
+            Err(EcError::NoUsableSensors)
         }
     } else {
         Ok((readings, last_error))
@@ -1342,6 +1355,23 @@ Level=60 3 0 0
                 SensorReading::new(0x78, "cpu", 45),
                 SensorReading::new(0x7B, "x7b", 60),
             ]
+        );
+    }
+
+    #[test]
+    fn read_sensor_readings_fails_when_no_sensor_is_usable() {
+        let (backend, bytes) = SharedBackend::new();
+        // Every offset reads the `0` sentinel (or an implausible value) and
+        // none was ever plausible: the whole sweep is a failed read, not an
+        // empty success, so `MaxReadErrors` can trip instead of the engine
+        // acting on its 0 °C fallback forever.
+        bytes.lock().unwrap()[0x78] = 0;
+        bytes.lock().unwrap()[0x7A] = 0x80;
+        let mut ec = Ec::new(backend);
+        let error = read_sensor_readings(&mut ec, &[0x78, 0x7A], &[]).unwrap_err();
+        assert!(
+            matches!(error, EcError::NoUsableSensors),
+            "unexpected error: {error:?}"
         );
     }
 
