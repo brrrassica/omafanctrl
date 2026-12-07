@@ -1083,11 +1083,11 @@ mod tests {
         let config = Config::from_file(&path).unwrap();
         let mut daemon = Daemon::new(ec(backend), config, path.clone());
 
-        // Start in Manual mode with the default level (the safety floor).
+        // Start in Manual mode with the default level (the documented default).
         daemon
             .handle_command(Command::SetMode(Mode::Manual))
             .unwrap();
-        assert_eq!(control_register(&bytes), 1);
+        assert_eq!(control_register(&bytes), 3);
 
         // Reload a configuration that raises the manual level.
         std::fs::write(

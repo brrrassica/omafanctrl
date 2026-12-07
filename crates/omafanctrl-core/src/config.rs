@@ -323,7 +323,7 @@ impl Default for General {
         Self {
             active: 2,
             cycle: 5,
-            man_fan_speed: 1,
+            man_fan_speed: 3,
             man_mode_exit: 78,
             max_read_errors: 10,
             process_priority: 2,
@@ -421,7 +421,7 @@ impl Default for SmartMode {
 }
 
 /// A fully parsed and validated configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
     /// The `[General]` section.
     pub general: General,
@@ -433,6 +433,38 @@ pub struct Config {
     pub smart_modes: Vec<SmartMode>,
     /// Any unrecognised sections, preserved for round-tripping.
     pub extra_sections: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl Default for Config {
+    /// The built-in default configuration: Smart mode with the same thresholds
+    /// as the module example, so that `Config::default().validate()` succeeds
+    /// (an empty `smart_modes` list would violate `SmartModeMissing`).
+    fn default() -> Self {
+        Self {
+            general: General::default(),
+            sensors: Sensors::default(),
+            fan_levels: FanLevels::default(),
+            smart_modes: vec![SmartMode {
+                label: Some("Smart Mode 1/".to_string()),
+                levels: vec![
+                    SmartLevel {
+                        temperature: 45,
+                        fan_level: 1,
+                        hyst_up: 0,
+                        hyst_down: 0,
+                    },
+                    SmartLevel {
+                        temperature: 60,
+                        fan_level: 3,
+                        hyst_up: 0,
+                        hyst_down: 0,
+                    },
+                ],
+                ..SmartMode::default()
+            }],
+            extra_sections: BTreeMap::new(),
+        }
+    }
 }
 
 impl Config {
@@ -1604,6 +1636,26 @@ Foo=bar
         // BIOS and Manual startup modes do not require a smart mode.
         assert!("Active=0\n".parse::<Config>().is_ok());
         assert!("Active=3\n".parse::<Config>().is_ok());
+    }
+
+    #[test]
+    fn default_config_validates_and_round_trips() {
+        // The type's own default must satisfy the invariants `validate()`
+        // enforces: Smart mode is selected, so a built-in threshold set has to
+        // be present (an empty list would trip `SmartModeMissing`).
+        let config = Config::default();
+        assert_eq!(config.general.active, 2);
+        assert!(config.validate().is_ok());
+        let reparsed: Config = config.to_ini().parse().unwrap();
+        assert_eq!(reparsed, config);
+    }
+
+    #[test]
+    fn default_man_fan_speed_matches_the_documented_default() {
+        // `docs/configuration.md` and the shipped e14-gen4 profile both use
+        // manual fan level 3.
+        assert_eq!(General::default().man_fan_speed, 3);
+        assert_eq!(Config::default().general.man_fan_speed, 3);
     }
 
     #[test]

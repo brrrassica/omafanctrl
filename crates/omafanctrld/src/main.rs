@@ -154,9 +154,10 @@ fn load_config(path: &Path) -> Config {
                 path = %path.display(),
                 "failed to load configuration; using defaults"
             );
-            // Fail safe: the default fallback starts in BIOS mode rather than
-            // Smart, since with no parsed `[SmartMode]` thresholds Smart control
-            // would only ever command the safety floor.
+            // Fail safe: start in BIOS mode rather than Smart. The built-in
+            // defaults include a usable Smart mode, but when the user's own
+            // thresholds cannot be parsed, firmware control is the safer
+            // choice until the configuration is fixed.
             Config {
                 general: General {
                     active: 0,
