@@ -142,7 +142,7 @@ fi
 
 info "Reloading systemd and restarting omafanctrld"
 systemctl daemon-reload
-if systemctl list-unit-files omafanctrld.service >/dev/null 2>&1; then
+if [[ -f /usr/lib/systemd/system/omafanctrld.service ]]; then
   systemctl restart omafanctrld \
     || warn "omafanctrld failed to restart; check: journalctl -u omafanctrld -e"
 else

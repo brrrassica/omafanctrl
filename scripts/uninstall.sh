@@ -110,7 +110,7 @@ fi
 # ---------------------------------------------------------------------------
 
 info "Stopping the omafanctrld service"
-if systemctl list-unit-files omafanctrld.service >/dev/null 2>&1; then
+if [[ -f /usr/lib/systemd/system/omafanctrld.service ]]; then
   # ExecStopPost runs `omafanctrld --revert`, so the fan is reverted on stop.
   systemctl disable --now omafanctrld 2>/dev/null || true
 fi
