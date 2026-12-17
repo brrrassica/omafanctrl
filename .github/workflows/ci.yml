@@ -130,7 +130,7 @@ jobs:
           echo "Publishing omafanctrl $version"
 
       - name: Download omafanctrl.zip
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: omafanctrl.zip
 
