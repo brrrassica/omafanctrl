@@ -28,7 +28,7 @@ jobs:
             base-devel git rust pkgconf gtk4 libadwaita dbus
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Format
         run: cargo fmt --all --check
@@ -54,7 +54,7 @@ jobs:
             base-devel git rust pkgconf gtk4 libadwaita dbus zip
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Build release binaries
         run: cargo build --release --locked --workspace
@@ -120,7 +120,7 @@ jobs:
       contents: write
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Read version
         id: version
