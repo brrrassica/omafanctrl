@@ -28,7 +28,7 @@ pub struct ProbeReport {
     pub fan_control: u8,
     /// The decoded fan speed in RPM, from the EC tachometer registers.
     pub fan_rpm: u16,
-    /// The decoded temperature sensors (implausible values omitted).
+    /// The decoded temperature sensors (absent and implausible values omitted).
     pub temperatures: Vec<TemperatureReading>,
     /// The realtime fan status from `/proc/acpi/ibm/fan`, when available.
     ///
@@ -84,7 +84,7 @@ pub fn probe_with_acpi<B: EcBackend>(
         .iter()
         .filter_map(|&offset| {
             let celsius = window[usize::from(offset)];
-            (celsius <= TEMP_MAX_C).then_some(TemperatureReading { offset, celsius })
+            (celsius > 0 && celsius <= TEMP_MAX_C).then_some(TemperatureReading { offset, celsius })
         })
         .collect();
     Ok(ProbeReport {
@@ -261,6 +261,28 @@ mod tests {
                 .any(|reading| reading.offset == 0x79)
         );
         assert_eq!(report.fan_control_description(), "manual level 3");
+    }
+
+    #[test]
+    fn omits_absent_temperature_sentinel() {
+        let mut backend = MockBackend::default();
+        backend.bytes[usize::from(REG_FAN_CONTROL)] = 3;
+        backend.bytes[usize::from(REG_FAN_RPM_LOW)] = 0x34;
+        backend.bytes[usize::from(REG_FAN_RPM_HIGH)] = 0x12;
+        backend.bytes[0x78] = 0; // absent sentinel, skipped
+        backend.bytes[0x79] = 200; // implausible, skipped
+        backend.bytes[0x7A] = 55;
+        let mut ec = Ec::new(backend);
+
+        let report = probe(&mut ec).unwrap();
+
+        assert_eq!(
+            report.temperatures,
+            vec![TemperatureReading {
+                offset: 0x7A,
+                celsius: 55
+            }]
+        );
     }
 
     #[test]

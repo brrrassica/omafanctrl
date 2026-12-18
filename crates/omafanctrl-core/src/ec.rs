@@ -202,6 +202,13 @@ pub enum EcError {
         actual: u8,
     },
 
+    /// A temperature sensor returned the EC's absent-sensor sentinel (`0`).
+    #[error("temperature sensor 0x{offset:02X} returned the absent-sensor sentinel 0")]
+    SensorAbsent {
+        /// The sensor register offset.
+        offset: u8,
+    },
+
     /// A temperature sensor returned an implausible value.
     #[error(
         "temperature sensor 0x{offset:02X} returned {value} °C, outside the sane range 0..=127 °C"
@@ -456,16 +463,24 @@ impl<B: EcBackend> Ec<B> {
         })
     }
 
-    /// Read a single temperature sensor, rejecting implausible values.
+    /// Read a single temperature sensor, rejecting absent and implausible
+    /// values.
+    ///
+    /// `0` is the EC's absent-sensor sentinel (mirroring TPFanCtrl2), so it is
+    /// reported as [`EcError::SensorAbsent`] rather than a plausible 0 °C.
     pub fn read_temperature(&mut self, offset: u8) -> Result<u8, EcError> {
         let value = self.read_byte(offset)?;
+        if value == 0 {
+            return Err(EcError::SensorAbsent { offset });
+        }
         if value > TEMP_MAX_C {
             return Err(EcError::TemperatureOutOfRange { offset, value });
         }
         Ok(value)
     }
 
-    /// Read several temperature sensors, skipping implausible values.
+    /// Read several temperature sensors, skipping absent and implausible
+    /// values.
     ///
     /// Unlike [`Ec::read_temperature`], a single bad sensor does not fail the
     /// whole batch; it is simply omitted from the result.
@@ -476,7 +491,7 @@ impl<B: EcBackend> Ec<B> {
         let mut readings = Vec::with_capacity(offsets.len());
         for &offset in offsets {
             let value = self.read_byte(offset)?;
-            if value <= TEMP_MAX_C {
+            if value > 0 && value <= TEMP_MAX_C {
                 readings.push(TemperatureReading {
                     offset,
                     celsius: value,
@@ -778,6 +793,14 @@ mod tests {
     }
 
     #[test]
+    fn rejects_absent_temperature_sentinel() {
+        let mut ec = ec();
+
+        let error = ec.read_temperature(0x78).unwrap_err();
+        assert!(matches!(error, EcError::SensorAbsent { offset: 0x78 }));
+    }
+
+    #[test]
     fn rejects_implausible_temperature() {
         let mut ec = ec();
         ec.backend.bytes[0x78] = 200;
@@ -792,12 +815,13 @@ mod tests {
     }
 
     #[test]
-    fn skips_implausible_temperatures_in_batch() {
+    fn skips_absent_and_implausible_temperatures_in_batch() {
         let mut ec = ec();
         ec.backend.bytes[0x78] = 45;
-        ec.backend.bytes[0x79] = 200;
-        ec.backend.bytes[0x7A] = 60;
-        let readings = ec.read_temperatures(&[0x78, 0x79, 0x7A]).unwrap();
+        ec.backend.bytes[0x79] = 0;
+        ec.backend.bytes[0x7A] = 200;
+        ec.backend.bytes[0x7B] = 60;
+        let readings = ec.read_temperatures(&[0x78, 0x79, 0x7A, 0x7B]).unwrap();
         assert_eq!(
             readings,
             vec![
@@ -806,7 +830,7 @@ mod tests {
                     celsius: 45
                 },
                 TemperatureReading {
-                    offset: 0x7A,
+                    offset: 0x7B,
                     celsius: 60
                 },
             ]

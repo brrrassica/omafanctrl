@@ -215,6 +215,15 @@ pub fn read_sensor_readings<B: EcBackend>(
                     last_error = Some(EcError::SensorUnplausible { offset });
                 }
             }
+            // `read_temperature` rejects the 0 sentinel. Preserve the engine's
+            // distinction: never-plausible absent sensors stay excluded without
+            // an error, while a previously plausible sensor turning absent is
+            // reported as unplausible so it consumes the failure budget.
+            Err(EcError::SensorAbsent { .. }) => {
+                if was_plausible {
+                    last_error = Some(EcError::SensorUnplausible { offset });
+                }
+            }
             Err(error @ EcError::TemperatureOutOfRange { .. }) => {
                 if was_plausible {
                     last_error = Some(error);
