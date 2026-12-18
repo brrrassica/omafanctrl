@@ -187,8 +187,10 @@ fn read_acpi_fan() -> Option<thinkpad_acpi::FanStatus> {
 struct SweepPoint {
     /// The EC fan-control level that was applied.
     level: u8,
-    /// The fan speed read from the EC tachometer registers.
-    ec_rpm: u16,
+    /// The fan speed read from the EC tachometer registers, or `None` when
+    /// the EC reported a sentinel (`0` stale tachometer, `0xFFFF` absent or
+    /// disconnected fan) instead of a plausible speed.
+    ec_rpm: Option<u16>,
     /// The realtime fan speed from `/proc/acpi/ibm/fan`, when available.
     acpi_rpm: Option<u16>,
 }
@@ -313,10 +315,24 @@ fn run_sweep<B: EcBackend>(ec: &mut Ec<B>, settle: Duration, json: bool) -> Resu
         }
         match guard.read_fan_rpm() {
             Ok(ec_rpm) => {
+                // 0 RPM under a commanded nonzero level is the stale/zero
+                // tachometer sentinel; record it as absent, not as a speed.
+                let ec_rpm = (ec_rpm != 0).then_some(ec_rpm);
                 let acpi_rpm = thinkpad_acpi::read_fan_speed().ok();
                 points.push(SweepPoint {
                     level,
                     ec_rpm,
+                    acpi_rpm,
+                });
+            }
+            Err(EcError::FanRpmSentinel) => {
+                // The tachometer reads 0xFFFF (absent/disconnected fan).
+                // Record the sample as absent and keep sweeping: the other
+                // levels may still observe a working tachometer.
+                let acpi_rpm = thinkpad_acpi::read_fan_speed().ok();
+                points.push(SweepPoint {
+                    level,
+                    ec_rpm: None,
                     acpi_rpm,
                 });
             }
@@ -352,10 +368,14 @@ fn format_sweep(points: &[SweepPoint]) -> String {
     out.push_str("Fan level sweep (level -> EC RPM / ACPI RPM, expected RPM):\n");
     for point in points {
         let expected = fan_curve::rpm_for_level(point.level);
-        let marker = match expected {
-            Some(expected) if expected == point.ec_rpm => "ok",
-            Some(_) => "differs",
-            None => "n/a",
+        let ec = point
+            .ec_rpm
+            .map_or_else(|| "sentinel".to_string(), |rpm| rpm.to_string());
+        let marker = match (point.ec_rpm, expected) {
+            (Some(ec_rpm), Some(expected)) if ec_rpm == expected => "ok",
+            (Some(_), Some(_)) => "differs",
+            (Some(_), None) => "n/a",
+            (None, _) => "sentinel",
         };
         let acpi = point
             .acpi_rpm
@@ -363,7 +383,7 @@ fn format_sweep(points: &[SweepPoint]) -> String {
         out.push_str(&format!(
             "  level {} -> EC {} RPM / ACPI {} RPM (expected {}) [{}]\n",
             point.level,
-            point.ec_rpm,
+            ec,
             acpi,
             expected.map_or_else(|| "?".to_string(), |value| value.to_string()),
             marker
@@ -381,12 +401,15 @@ fn format_sweep_json(points: &[SweepPoint]) -> String {
         if index > 0 {
             out.push_str(", ");
         }
+        let ec = point
+            .ec_rpm
+            .map_or_else(|| "null".to_string(), |rpm| rpm.to_string());
         let acpi = point
             .acpi_rpm
             .map_or_else(|| "null".to_string(), |rpm| rpm.to_string());
         out.push_str(&format!(
             "{{\"level\": {}, \"ec_rpm\": {}, \"acpi_rpm\": {}}}",
-            point.level, point.ec_rpm, acpi
+            point.level, ec, acpi
         ));
     }
     out.push_str("]\n}\n");
@@ -396,7 +419,9 @@ fn format_sweep_json(points: &[SweepPoint]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omafanctrl_core::ec::{EC_WINDOW_SIZE, FAN_BIOS_AUTO, REG_FAN_CONTROL};
+    use omafanctrl_core::ec::{
+        EC_WINDOW_SIZE, FAN_BIOS_AUTO, REG_FAN_CONTROL, REG_FAN_RPM_HIGH, REG_FAN_RPM_LOW,
+    };
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone)]
@@ -455,5 +480,47 @@ mod tests {
             bytes.lock().unwrap()[usize::from(REG_FAN_CONTROL)],
             FAN_BIOS_AUTO
         );
+    }
+
+    #[test]
+    fn sweep_tolerates_sentinel_tachometer() {
+        let (backend, bytes) = SharedBackend::new();
+        {
+            let mut window = bytes.lock().unwrap();
+            window[usize::from(REG_FAN_RPM_LOW)] = 0xFF;
+            window[usize::from(REG_FAN_RPM_HIGH)] = 0xFF;
+        }
+        let mut ec = Ec::new(backend).with_min_write_interval(Duration::ZERO);
+        // Every level reads the 0xFFFF sentinel; the sweep must record the
+        // samples as absent and complete instead of aborting.
+        run_sweep(&mut ec, Duration::ZERO, true).unwrap();
+        assert_eq!(
+            bytes.lock().unwrap()[usize::from(REG_FAN_CONTROL)],
+            FAN_BIOS_AUTO
+        );
+    }
+
+    #[test]
+    fn formats_sweep_sentinel_points() {
+        let points = vec![
+            SweepPoint {
+                level: 1,
+                ec_rpm: Some(1800),
+                acpi_rpm: Some(1800),
+            },
+            SweepPoint {
+                level: 2,
+                ec_rpm: None,
+                acpi_rpm: None,
+            },
+        ];
+        let text = format_sweep(&points);
+        assert!(text.contains("level 1 -> EC 1800 RPM / ACPI 1800 RPM (expected 1800) [ok]"));
+        assert!(
+            text.contains("level 2 -> EC sentinel RPM / ACPI ? RPM (expected 2200) [sentinel]")
+        );
+        let json = format_sweep_json(&points);
+        assert!(json.contains("{\"level\": 1, \"ec_rpm\": 1800, \"acpi_rpm\": 1800}"));
+        assert!(json.contains("{\"level\": 2, \"ec_rpm\": null, \"acpi_rpm\": null}"));
     }
 }

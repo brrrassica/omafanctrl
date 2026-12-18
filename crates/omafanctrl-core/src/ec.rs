@@ -135,6 +135,11 @@ pub const FAN_CONTROL_VERIFY_INTERVAL: Duration = Duration::from_millis(10);
 /// Number of low/high sample pairs attempted when reading the fan tachometer.
 pub const FAN_RPM_STABILITY_ATTEMPTS: u32 = 3;
 
+/// Fan tachometer sentinel: the EC reports `0xFFFF` instead of a speed when
+/// the tachometer is unavailable (absent or disconnected fan, or tachometer
+/// reporting disabled). It is never a plausible speed.
+pub const FAN_RPM_SENTINEL: u16 = u16::MAX;
+
 /// Errors produced by the EC access layer.
 #[derive(Debug, thiserror::Error)]
 pub enum EcError {
@@ -235,6 +240,16 @@ pub enum EcError {
         /// The number of low/high sample pairs attempted.
         attempts: u32,
     },
+
+    /// The fan tachometer returned the EC's `0xFFFF` sentinel.
+    ///
+    /// The EC reports 65535 RPM when the tachometer is unavailable: the fan
+    /// (or its tachometer) is absent or disconnected, or tachometer reporting
+    /// is disabled. The value is never a plausible speed.
+    #[error(
+        "fan tachometer returned the 0xFFFF sentinel (65535 RPM): the fan or its tachometer is absent or disconnected"
+    )]
+    FanRpmSentinel,
 
     /// The fan tachometer returned an implausible reading: 0 RPM while a
     /// nonzero fan level is commanded, indicating a stalled fan, a
@@ -444,6 +459,11 @@ impl<B: EcBackend> Ec<B> {
     /// the composed value. At most [`FAN_RPM_STABILITY_ATTEMPTS`] sample pairs
     /// are attempted; an unstable tachometer returns [`EcError::FanRpmUnstable`]
     /// instead of blocking the caller indefinitely.
+    ///
+    /// A composed reading of [`FAN_RPM_SENTINEL`] (`0xFFFF`) means the
+    /// tachometer is unavailable (an absent or disconnected fan) and is
+    /// rejected as [`EcError::FanRpmSentinel`] rather than published as a
+    /// plausible 65535 RPM.
     pub fn read_fan_rpm(&mut self) -> Result<u16, EcError> {
         // Read high, low, high: if the tachometer is incremented between the
         // two single-byte transactions, the high byte acts as a stability
@@ -454,7 +474,11 @@ impl<B: EcBackend> Ec<B> {
             let low = self.read_byte(REG_FAN_RPM_LOW)?;
             let high_again = self.read_byte(REG_FAN_RPM_HIGH)?;
             if high_again == high {
-                return Ok((u16::from(high) << 8) | u16::from(low));
+                let rpm = (u16::from(high) << 8) | u16::from(low);
+                if rpm == FAN_RPM_SENTINEL {
+                    return Err(EcError::FanRpmSentinel);
+                }
+                return Ok(rpm);
             }
             high = high_again;
         }
@@ -743,6 +767,16 @@ mod tests {
         ec.backend.bytes[usize::from(REG_FAN_RPM_LOW)] = 0xFF;
         ec.backend.bytes[usize::from(REG_FAN_RPM_HIGH)] = 0x12;
         assert_eq!(ec.read_fan_rpm().unwrap(), 0x12FF);
+    }
+
+    #[test]
+    fn rejects_fan_rpm_sentinel() {
+        let mut ec = ec();
+        ec.backend.bytes[usize::from(REG_FAN_RPM_LOW)] = 0xFF;
+        ec.backend.bytes[usize::from(REG_FAN_RPM_HIGH)] = 0xFF;
+
+        let error = ec.read_fan_rpm().unwrap_err();
+        assert!(matches!(error, EcError::FanRpmSentinel));
     }
 
     #[test]

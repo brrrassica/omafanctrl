@@ -183,7 +183,11 @@ impl<B: EcBackend> Daemon<B> {
     /// RPM and also marks the iteration as failed. A tachometer reading of 0
     /// RPM while the engine commands a nonzero fan level is implausible (a
     /// stalled fan, a disconnected tachometer, or a bad EC read): it also keeps
-    /// the last known RPM and marks the iteration as failed. After
+    /// the last known RPM and marks the iteration as failed. The EC's `0xFFFF`
+    /// tachometer sentinel (an absent or disconnected fan; see
+    /// [`EcError::FanRpmSentinel`]) is rejected by `Ec::read_fan_rpm` itself
+    /// and likewise keeps the last known RPM and marks the iteration as failed.
+    /// After
     /// [`General::max_read_errors`] consecutive failed *control* iterations an
     /// error is returned so the daemon exits and the watchdog reverts the fan.
     ///
@@ -1411,6 +1415,42 @@ mod tests {
         // Telemetry samples never consume the per-Cycle budget.
         assert!(daemon.sample().is_ok());
         assert_eq!(daemon.read_errors, 1);
+        assert!(daemon.tick(Instant::now()).is_ok());
+        assert!(daemon.tick(Instant::now()).is_err());
+    }
+
+    #[test]
+    fn daemon_counts_0xffff_tachometer_sentinel_as_failed() {
+        let (backend, bytes) = SharedBackend::new();
+        set_byte(&bytes, 0x78, 60);
+        let mut config = smart_config();
+        config.general.max_read_errors = 2;
+        let mut daemon = Daemon::new(
+            ec(backend),
+            config,
+            PathBuf::from("/nonexistent/omafanctrl.ini"),
+        );
+        let mut state_rx = daemon.state_receiver();
+
+        // Prime with a healthy iteration: the engine commands level 3.
+        set_byte(&bytes, REG_FAN_RPM_LOW, 0x3C);
+        set_byte(&bytes, REG_FAN_RPM_HIGH, 0x0F);
+        daemon.tick(Instant::now()).unwrap();
+        assert_eq!(daemon.read_errors, 0);
+        assert_eq!(state_rx.borrow_and_update().fan_rpm, 3900);
+
+        // The tachometer reads 0xFFFF (65535 RPM) while level 3 is commanded:
+        // the EC's absent/disconnected-fan sentinel. `Ec::read_fan_rpm`
+        // rejects it, so the iteration must count as failed — never as a
+        // healthy read that resets the error streak and leaks 65535 into
+        // telemetry — and the last known RPM must be retained.
+        set_byte(&bytes, REG_FAN_RPM_LOW, 0xFF);
+        set_byte(&bytes, REG_FAN_RPM_HIGH, 0xFF);
+        daemon.tick(Instant::now()).unwrap();
+        assert_eq!(daemon.read_errors, 1);
+        assert_eq!(state_rx.borrow_and_update().fan_rpm, 3900);
+
+        // The streak accumulates toward MaxReadErrors and eventually fails.
         assert!(daemon.tick(Instant::now()).is_ok());
         assert!(daemon.tick(Instant::now()).is_err());
     }

@@ -6,7 +6,8 @@
 
 use crate::ec::{
     EC_WINDOW_SIZE, Ec, EcBackend, EcError, FAN_BIOS_AUTO, FAN_DISENGAGED, FAN_LEVEL_MAX,
-    REG_FAN_CONTROL, REG_FAN_RPM_HIGH, REG_FAN_RPM_LOW, TEMP_MAX_C, TemperatureReading,
+    FAN_RPM_SENTINEL, REG_FAN_CONTROL, REG_FAN_RPM_HIGH, REG_FAN_RPM_LOW, TEMP_MAX_C,
+    TemperatureReading,
 };
 use crate::thinkpad_acpi::FanStatus;
 
@@ -26,8 +27,10 @@ pub struct ProbeReport {
     pub window: [u8; EC_WINDOW_SIZE],
     /// The raw fan control register value.
     pub fan_control: u8,
-    /// The decoded fan speed in RPM, from the EC tachometer registers.
-    pub fan_rpm: u16,
+    /// The decoded fan speed in RPM, from the EC tachometer registers, or
+    /// `None` when the EC reported a sentinel: `0` (stale/zero tachometer) or
+    /// [`FAN_RPM_SENTINEL`] `0xFFFF` (absent or disconnected fan).
+    pub fan_rpm: Option<u16>,
     /// The decoded temperature sensors (absent and implausible values omitted).
     pub temperatures: Vec<TemperatureReading>,
     /// The realtime fan status from `/proc/acpi/ibm/fan`, when available.
@@ -78,8 +81,11 @@ pub fn probe_with_acpi<B: EcBackend>(
 ) -> Result<ProbeReport, EcError> {
     let window = ec.read_window()?;
     let fan_control = window[usize::from(REG_FAN_CONTROL)];
-    let fan_rpm = (u16::from(window[usize::from(REG_FAN_RPM_HIGH)]) << 8)
+    let fan_rpm_raw = (u16::from(window[usize::from(REG_FAN_RPM_HIGH)]) << 8)
         | u16::from(window[usize::from(REG_FAN_RPM_LOW)]);
+    // `0` (stale tachometer) and `0xFFFF` (absent/disconnected fan) are EC
+    // sentinels, not plausible speeds; report them as absent.
+    let fan_rpm = (fan_rpm_raw != 0 && fan_rpm_raw != FAN_RPM_SENTINEL).then_some(fan_rpm_raw);
     let temperatures = KNOWN_SENSOR_OFFSETS
         .iter()
         .filter_map(|&offset| {
@@ -123,10 +129,19 @@ pub fn format_report(report: &ProbeReport) -> String {
         report.fan_control,
         report.fan_control_description()
     ));
-    out.push_str(&format!(
-        "Fan RPM (0x{REG_FAN_RPM_HIGH:02X}:0x{REG_FAN_RPM_LOW:02X}): {}\n",
-        report.fan_rpm
-    ));
+    match report.fan_rpm {
+        Some(fan_rpm) => out.push_str(&format!(
+            "Fan RPM (0x{REG_FAN_RPM_HIGH:02X}:0x{REG_FAN_RPM_LOW:02X}): {}\n",
+            fan_rpm
+        )),
+        None => {
+            let raw = (u16::from(report.window[usize::from(REG_FAN_RPM_HIGH)]) << 8)
+                | u16::from(report.window[usize::from(REG_FAN_RPM_LOW)]);
+            out.push_str(&format!(
+                "Fan RPM (0x{REG_FAN_RPM_HIGH:02X}:0x{REG_FAN_RPM_LOW:02X}): absent (0x{raw:04X} sentinel)\n"
+            ));
+        }
+    }
     match &report.acpi_fan {
         Some(fan) => out.push_str(&format!(
             "thinkpad_acpi fan (/proc/acpi/ibm/fan): status {}, speed {} RPM, level {}\n",
@@ -165,7 +180,10 @@ pub fn format_json(report: &ProbeReport) -> String {
         "  \"fan_control_description\": \"{}\",\n",
         report.fan_control_description()
     ));
-    out.push_str(&format!("  \"fan_rpm\": {},\n", report.fan_rpm));
+    let fan_rpm = report
+        .fan_rpm
+        .map_or_else(|| "null".to_string(), |rpm| rpm.to_string());
+    out.push_str(&format!("  \"fan_rpm\": {},\n", fan_rpm));
     match &report.acpi_fan {
         Some(fan) => out.push_str(&format!(
             "  \"acpi_fan\": {{\"status\": \"{}\", \"speed\": {}, \"level\": \"{}\"}},\n",
@@ -248,7 +266,7 @@ mod tests {
         let mut ec = Ec::new(backend);
         let report = probe(&mut ec).unwrap();
         assert_eq!(report.fan_control, 3);
-        assert_eq!(report.fan_rpm, 0x1234);
+        assert_eq!(report.fan_rpm, Some(0x1234));
         assert!(report.temperatures.contains(&TemperatureReading {
             offset: 0x78,
             celsius: 45
@@ -283,6 +301,45 @@ mod tests {
                 celsius: 55
             }]
         );
+    }
+
+    #[test]
+    fn reports_fan_rpm_sentinels_as_absent() {
+        // 0xFFFF: the EC's tachometer-unavailable sentinel (absent or
+        // disconnected fan).
+        let mut backend = MockBackend::default();
+        backend.bytes[usize::from(REG_FAN_CONTROL)] = 3;
+        backend.bytes[usize::from(REG_FAN_RPM_LOW)] = 0xFF;
+        backend.bytes[usize::from(REG_FAN_RPM_HIGH)] = 0xFF;
+        backend.bytes[0x78] = 45;
+        let mut ec = Ec::new(backend);
+        let report = probe(&mut ec).unwrap();
+        assert_eq!(report.fan_rpm, None);
+        let text = format_report(&report);
+        assert!(text.contains("absent (0xFFFF sentinel)"));
+        let json = format_json(&report);
+        assert!(json.contains("\"fan_rpm\": null"));
+
+        // 0: a stale/zero tachometer is likewise a sentinel, not 0 RPM.
+        let mut backend = MockBackend::default();
+        backend.bytes[usize::from(REG_FAN_CONTROL)] = 3;
+        backend.bytes[usize::from(REG_FAN_RPM_LOW)] = 0;
+        backend.bytes[usize::from(REG_FAN_RPM_HIGH)] = 0;
+        backend.bytes[0x78] = 45;
+        let mut ec = Ec::new(backend);
+        let report = probe(&mut ec).unwrap();
+        assert_eq!(report.fan_rpm, None);
+        assert!(format_report(&report).contains("absent (0x0000 sentinel)"));
+
+        // A near-miss value is not the sentinel and stays a real reading.
+        let mut backend = MockBackend::default();
+        backend.bytes[usize::from(REG_FAN_CONTROL)] = 3;
+        backend.bytes[usize::from(REG_FAN_RPM_LOW)] = 0x34;
+        backend.bytes[usize::from(REG_FAN_RPM_HIGH)] = 0x12;
+        backend.bytes[0x78] = 45;
+        let mut ec = Ec::new(backend);
+        let report = probe(&mut ec).unwrap();
+        assert_eq!(report.fan_rpm, Some(0x1234));
     }
 
     #[test]
@@ -326,7 +383,7 @@ mod tests {
             crate::thinkpad_acpi::parse_fan_status("status: enabled\nspeed: 3900\nlevel: 7\n")
                 .unwrap();
         let report = probe_with_acpi(&mut ec, Some(acpi)).unwrap();
-        assert_eq!(report.fan_rpm, 3900);
+        assert_eq!(report.fan_rpm, Some(3900));
         assert_eq!(report.acpi_fan.as_ref().unwrap().speed, 3900);
         let text = format_report(&report);
         assert!(text.contains("status enabled, speed 3900 RPM, level 7"));
