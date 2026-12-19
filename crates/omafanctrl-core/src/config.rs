@@ -34,7 +34,7 @@
 //! Level=60 3 0 0
 //! ```
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -983,6 +983,14 @@ fn build_sensors(entries: Vec<(String, String, usize)>) -> Result<Sensors, Confi
                 value: value.clone(),
                 reason: "expected a sensor sequence number 0..=255".to_string(),
             })?;
+            if sensors.names.contains_key(&sequence) {
+                return Err(ConfigError::InvalidValue {
+                    line,
+                    key,
+                    value,
+                    reason: "duplicate key; it was already defined earlier".to_string(),
+                });
+            }
             sensors.names.insert(sequence, value);
         } else {
             extra.insert(key, value);
@@ -996,6 +1004,11 @@ fn build_sensors(entries: Vec<(String, String, usize)>) -> Result<Sensors, Confi
 fn build_fan_levels(entries: Vec<(String, String, usize)>) -> Result<FanLevels, ConfigError> {
     let mut fan_levels = FanLevels::default();
     let mut extra = BTreeMap::new();
+    // `FanLevels::default()` pre-fills the E14 Gen 4 curve so a config without
+    // `LevelN` keys still works. Entries here override those defaults, so
+    // duplicates are tracked separately and rejected rather than silently
+    // overwriting the earlier entry.
+    let mut seen = BTreeSet::new();
     for (key, value, line) in entries {
         if let Some(rest) = key.strip_prefix("level") {
             let level = rest.parse::<u8>().map_err(|_| ConfigError::InvalidValue {
@@ -1012,6 +1025,14 @@ fn build_fan_levels(entries: Vec<(String, String, usize)>) -> Result<FanLevels, 
                     value: value.clone(),
                     reason: "expected an RPM value 0..=65535".to_string(),
                 })?;
+            if !seen.insert(level) {
+                return Err(ConfigError::InvalidValue {
+                    line,
+                    key: key.clone(),
+                    value: value.clone(),
+                    reason: "duplicate key; it was already defined earlier".to_string(),
+                });
+            }
             fan_levels.levels.insert(level, rpm);
         } else {
             extra.insert(key, value);
@@ -1586,6 +1607,36 @@ Foo=bar
             ConfigError::InvalidValue { line, key, .. } => {
                 assert_eq!(line, 2);
                 assert_eq!(key, "cycle");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_fan_level_keys() {
+        // A repeated `LevelN` used to silently overwrite the earlier entry via
+        // last-wins `insert`; it must be rejected so a typo cannot erase data.
+        let error = "[FanLevels]\nLevel1=1800\nLevel1=2200\n"
+            .parse::<Config>()
+            .unwrap_err();
+        match error {
+            ConfigError::InvalidValue { line, key, .. } => {
+                assert_eq!(line, 3);
+                assert_eq!(key, "level1");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn rejects_duplicate_sensor_name_keys() {
+        let error = "Active=0\nSensorName0=CPU\nSensorName0=GPU\n"
+            .parse::<Config>()
+            .unwrap_err();
+        match error {
+            ConfigError::InvalidValue { line, key, .. } => {
+                assert_eq!(line, 3);
+                assert_eq!(key, "sensorname0");
             }
             other => panic!("unexpected error: {other:?}"),
         }
