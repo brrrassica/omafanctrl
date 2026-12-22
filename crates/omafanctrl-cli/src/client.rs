@@ -121,8 +121,8 @@ mod tests {
         // A socket that accepts the connection but never speaks the D-Bus
         // handshake simulates a stalled system bus: without the deadline, the
         // connection setup would hang forever and block the hotkey binding.
-        let path = std::env::temp_dir()
-            .join(format!("omafanctrl-stalled-bus-{}", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("omafanctrl-stalled-bus-{}", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
         std::thread::spawn(move || {
