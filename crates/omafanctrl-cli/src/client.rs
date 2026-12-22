@@ -1,8 +1,9 @@
 //! D-Bus client for the `omafanctrl` daemon.
 //!
-//! Every call is wrapped in a timeout so a hotkey binding can never hang: if the
-//! daemon is unresponsive or a polkit prompt is left unanswered, the command
-//! fails fast with a clear message instead of blocking the compositor.
+//! Connection setup and every call are wrapped in a timeout so a hotkey
+//! binding can never hang: if the bus is stalled, the daemon is unresponsive,
+//! or a polkit prompt is left unanswered, the command fails fast with a clear
+//! message instead of blocking the compositor.
 
 use std::time::Duration;
 
@@ -17,13 +18,24 @@ pub struct Client {
 
 impl Client {
     /// Connect to the system bus and resolve the control interface.
+    ///
+    /// The advertised timeout bounds the *entire* setup, not just the later
+    /// method calls: a stalled system bus would otherwise hang before any
+    /// timed call. The bus connection and the interface resolution share one
+    /// deadline, so connecting cannot exceed `timeout` in total.
     pub async fn connect(timeout: Duration) -> Result<Self> {
-        let connection = zbus::Connection::system()
+        let deadline = tokio::time::Instant::now() + timeout;
+        let connection = tokio::time::timeout_at(deadline, zbus::Connection::system())
             .await
+            .map_err(|_| anyhow!("timed out connecting to the D-Bus system bus after {timeout:?}"))?
             .context("failed to connect to the D-Bus system bus")?;
-        let proxy = zbus::Proxy::new(&connection, BUS_NAME, OBJECT_PATH, INTERFACE_NAME)
-            .await
-            .context("failed to resolve the omafanctrl interface; is omafanctrld running?")?;
+        let proxy = tokio::time::timeout_at(
+            deadline,
+            zbus::Proxy::new(&connection, BUS_NAME, OBJECT_PATH, INTERFACE_NAME),
+        )
+        .await
+        .map_err(|_| anyhow!("timed out resolving the omafanctrl interface after {timeout:?}"))?
+        .context("failed to resolve the omafanctrl interface; is omafanctrld running?")?;
         Ok(Self { proxy, timeout })
     }
 
@@ -103,6 +115,47 @@ fn describe_method_error(name: &str, detail: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn connect_times_out_when_the_bus_is_stalled() {
+        // A socket that accepts the connection but never speaks the D-Bus
+        // handshake simulates a stalled system bus: without the deadline, the
+        // connection setup would hang forever and block the hotkey binding.
+        let path = std::env::temp_dir()
+            .join(format!("omafanctrl-stalled-bus-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || {
+            // Hold every accepted connection open without responding.
+            while let Ok((_stream, _)) = listener.accept() {
+                std::thread::sleep(Duration::from_secs(60));
+            }
+        });
+
+        // SAFETY: this is the only test in the binary that touches the
+        // environment, and it restores (removes) the variable immediately
+        // after the awaited call returns.
+        unsafe {
+            std::env::set_var(
+                "DBUS_SYSTEM_BUS_ADDRESS",
+                format!("unix:path={}", path.display()),
+            );
+        }
+        let result = Client::connect(Duration::from_millis(250)).await;
+        unsafe { std::env::remove_var("DBUS_SYSTEM_BUS_ADDRESS") };
+        let _ = std::fs::remove_file(&path);
+
+        let error = match result {
+            Ok(_) => panic!("connect must fail with a timeout against a stalled bus"),
+            Err(error) => error,
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("timed out connecting to the D-Bus system bus"),
+            "unexpected error: {error:#}"
+        );
+    }
 
     #[test]
     fn describes_authorization_errors() {
