@@ -121,9 +121,11 @@ pub enum ValidationError {
     #[error("`ManFanSpeed` must be 1..=7, got {0}")]
     ManFanSpeedOutOfRange(u8),
 
-    /// `ManModeExit` was at or above the sensor ceiling, making the
+    /// `ManModeExit` was outside the reachable range: `0` is below any usable
+    /// sensor reading (usable readings are `1..=127` °C), so Manual mode would
+    /// exit immediately, and values at/above the sensor ceiling make the
     /// Manual-mode safety exit unreachable.
-    #[error("`ManModeExit` must be 0..={} °C, got {}", TEMP_MAX_C - 1, .0)]
+    #[error("`ManModeExit` must be 1..={} °C, got {}", TEMP_MAX_C - 1, .0)]
     ManModeExitOutOfRange(u8),
 
     /// `IconLevels` did not contain exactly three temperatures.
@@ -462,11 +464,14 @@ impl Config {
                 general.man_fan_speed,
             ));
         }
-        // Usable sensor readings are capped at `TEMP_MAX_C`, and the exit check
-        // is strict (`max_temperature > man_mode_exit`), so a threshold at or
+        // Usable sensor readings are `1..=TEMP_MAX_C` °C (`0` is the EC's
+        // absent-sensor sentinel) and the exit check is strict
+        // (`max_temperature > man_mode_exit`). A threshold of `0` is below any
+        // usable reading, so Manual mode would exit on the very first
+        // evaluation and silently stop being Manual mode; a threshold at or
         // above the cap could never be reached and would silently disable the
         // Manual-mode safety exit.
-        if general.man_mode_exit >= TEMP_MAX_C {
+        if general.man_mode_exit == 0 || general.man_mode_exit >= TEMP_MAX_C {
             return Err(ValidationError::ManModeExitOutOfRange(
                 general.man_mode_exit,
             ));
@@ -1575,6 +1580,21 @@ Foo=bar
             error,
             ConfigError::Validation(ValidationError::CycleTooSmall(0))
         ));
+    }
+
+    #[test]
+    fn rejects_man_mode_exit_zero() {
+        // Usable readings are `1..=127` °C, so a `0` threshold is below any
+        // usable reading: the engine's exit check (`max_temperature >
+        // man_mode_exit`) would fire on the first evaluation and Manual mode
+        // would silently exit immediately.
+        let error = "ManModeExit=0\n".parse::<Config>().unwrap_err();
+        assert!(matches!(
+            error,
+            ConfigError::Validation(ValidationError::ManModeExitOutOfRange(0))
+        ));
+        // The minimum reachable threshold stays valid.
+        assert!("ManModeExit=1\nLevel=50 2 0 0\n".parse::<Config>().is_ok());
     }
 
     #[test]
