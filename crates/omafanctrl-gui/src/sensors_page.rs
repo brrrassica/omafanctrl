@@ -5,6 +5,7 @@
 //! suffix — matching the flat row style of the dashboard.
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use adw::prelude::*;
@@ -18,10 +19,43 @@ use crate::state::{AppState, sensor_is_ignored, set_sensor_ignored};
 pub struct SensorsPage {
     root: adw::PreferencesPage,
     group: adw::PreferencesGroup,
-    /// Rows currently added to `group`, so they can be removed on rebuild.
-    rows: RefCell<Vec<gtk::Widget>>,
+    /// Rows currently added to `group`, with their sensor offset and the text
+    /// the rebuild applied, so they can be removed on rebuild and uncommitted
+    /// edits can be detected.
+    rows: RefCell<Vec<SensorRow>>,
     state: AppState,
     known: Rc<RefCell<Vec<(String, u8)>>>,
+}
+
+/// One built sensor row.
+struct SensorRow {
+    /// The sensor register offset the row was built for.
+    offset: u8,
+    /// The text the rebuild applied to the row (the stored config name, if
+    /// any). Text differing from this on the next rebuild is an uncommitted
+    /// in-progress edit and must survive the rebuild.
+    applied_text: String,
+    widget: gtk::Widget,
+}
+
+/// The text a rebuilt row should show.
+///
+/// A captured text differing from the previously applied text is an
+/// uncommitted in-progress edit and wins over the freshly applied config
+/// value; a captured text equal to the applied text means the row was idle,
+/// so the fresh config value stands (daemon-side renames must show up).
+fn preserved_text(applied: &str, captured: &str) -> Option<String> {
+    (captured != applied).then(|| captured.to_string())
+}
+
+/// A row's in-progress editing state, captured before a rebuild.
+struct RowEditState {
+    /// The text the row was built with (the stored config name, if any).
+    applied: String,
+    /// The row's current text (possibly an uncommitted edit).
+    text: String,
+    /// Whether the row had the keyboard focus.
+    focused: bool,
 }
 
 impl SensorsPage {
@@ -65,9 +99,25 @@ impl SensorsPage {
     }
 
     /// Rebuild the rows for the given sensors.
+    ///
+    /// Config updates arrive while the user may be typing (e.g. after
+    /// toggling another sensor's switch, the daemon echoes the config), so
+    /// each row's uncommitted text and focus are captured before the rows are
+    /// removed and reapplied to the fresh ones.
     fn rebuild_rows(&self, sensors: &[(String, u8)]) {
+        let mut in_progress: HashMap<u8, RowEditState> = HashMap::new();
         for row in self.rows.borrow_mut().drain(..) {
-            self.group.remove(&row);
+            if let Ok(entry) = row.widget.clone().downcast::<adw::EntryRow>() {
+                in_progress.insert(
+                    row.offset,
+                    RowEditState {
+                        applied: row.applied_text,
+                        text: entry.text().to_string(),
+                        focused: entry.has_focus(),
+                    },
+                );
+            }
+            self.group.remove(&row.widget);
         }
         let config = self.state.config.borrow().clone();
         for (name, offset) in sensors {
@@ -94,6 +144,23 @@ impl SensorsPage {
                     row.set_text(display);
                 }
             }
+
+            // Restore in-progress edits: uncommitted text survives config
+            // refreshes, and the row being edited keeps the keyboard focus.
+            // The comparison is against the text the *previous* rebuild
+            // applied, so idle rows always show the fresh config value (and
+            // daemon-side renames are never hidden).
+            if let Some(edit) = in_progress.get(offset) {
+                if let Some(text) = preserved_text(&edit.applied, &edit.text) {
+                    row.set_text(&text);
+                }
+                if edit.focused {
+                    row.grab_focus();
+                }
+            }
+            // The text this rebuild leaves on the row: the next rebuild
+            // compares against it to detect uncommitted edits.
+            let applied_text = row.text().to_string();
 
             // Enable/disable switch as a suffix.
             let switch = gtk::Switch::new();
@@ -146,7 +213,11 @@ impl SensorsPage {
             });
 
             self.group.add(&row);
-            self.rows.borrow_mut().push(row.upcast());
+            self.rows.borrow_mut().push(SensorRow {
+                offset: *offset,
+                applied_text,
+                widget: row.upcast(),
+            });
         }
     }
 
@@ -159,5 +230,36 @@ impl SensorsPage {
             return;
         }
         self.rebuild_rows(&sensors);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_rows_show_the_fresh_config_value() {
+        // The row was not being edited: a daemon-side rename must show up.
+        assert_eq!(preserved_text("cpu", "cpu"), None);
+        assert_eq!(preserved_text("", ""), None);
+        // An empty captured text where a name was applied is still an edit
+        // (the user cleared the field).
+        assert_eq!(preserved_text("cpu", ""), Some(String::new()));
+        // Typed text on a row that had no stored name is an in-progress edit.
+        assert_eq!(preserved_text("", "cpu"), Some("cpu".to_string()));
+    }
+
+    #[test]
+    fn in_progress_edits_win_over_the_config_value() {
+        assert_eq!(
+            preserved_text("cpu", "cpu2"),
+            Some("cpu2".to_string()),
+            "uncommitted typed text must survive the rebuild"
+        );
+        assert_eq!(
+            preserved_text("", "x"),
+            Some("x".to_string()),
+            "typed text on a previously unnamed row must survive"
+        );
     }
 }
