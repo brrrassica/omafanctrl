@@ -5,7 +5,13 @@
 //! `StateChanged` and `ConfigChanged` signals, polls `GetState`/`GetConfig` as a
 //! fallback, and forwards updates to the UI over an [`async_channel`]. Commands
 //! travel the other way.
+//!
+//! The GUI may autostart before the daemon (or the system bus itself) is ready,
+//! so the connect/subscribe phase is retried every [`RECONNECT_INTERVAL`] until
+//! it succeeds instead of killing the worker: the error page recovers on its
+//! own as soon as the daemon becomes reachable.
 
+use std::future::Future;
 use std::time::Duration;
 
 use async_channel::{Receiver, Sender};
@@ -54,6 +60,10 @@ impl ClientHandle {
     }
 }
 
+/// Delay between reconnection attempts while the daemon or the system bus is
+/// not ready yet.
+const RECONNECT_INTERVAL: Duration = Duration::from_secs(3);
+
 /// Spawn the background client thread and return a handle to it.
 pub fn spawn() -> ClientHandle {
     let (update_tx, update_rx) = async_channel::unbounded();
@@ -82,53 +92,59 @@ pub fn spawn() -> ClientHandle {
     }
 }
 
+/// Retry `setup` until it succeeds, waiting `interval` between attempts.
+///
+/// Startup connection failures must not kill the worker (the GUI may start
+/// before the daemon or the bus), so the setup is retried indefinitely.
+/// `Update::Error` is emitted exactly once — on the first failure — so the
+/// error page shows the reason without being spammed while retrying.
+async fn retry_until_connected<T, F, Fut>(
+    updates: &Sender<Update>,
+    interval: Duration,
+    mut setup: F,
+) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, String>>,
+{
+    let mut reported_failure = false;
+    loop {
+        match setup().await {
+            Ok(session) => return session,
+            Err(error) => {
+                if !reported_failure {
+                    reported_failure = true;
+                    let _ = updates.send(Update::Error(error)).await;
+                }
+                tokio::time::sleep(interval).await;
+            }
+        }
+    }
+}
+
 /// The background event loop.
 async fn run(updates: Sender<Update>, commands: Receiver<Command>) {
-    let connection = match zbus::Connection::system().await {
-        Ok(connection) => connection,
-        Err(error) => {
-            let _ = updates
-                .send(Update::Error(format!(
-                    "failed to connect to the system bus: {error}"
-                )))
-                .await;
-            return;
-        }
-    };
-    let proxy = match zbus::Proxy::new(&connection, BUS_NAME, OBJECT_PATH, INTERFACE_NAME).await {
-        Ok(proxy) => proxy,
-        Err(error) => {
-            let _ = updates
-                .send(Update::Error(format!(
-                    "the omafanctrl daemon is not available: {error}"
-                )))
-                .await;
-            return;
-        }
-    };
-
-    let mut state_signals = match proxy.receive_signal("StateChanged").await {
-        Ok(signals) => signals,
-        Err(error) => {
-            let _ = updates
-                .send(Update::Error(format!(
-                    "failed to subscribe to StateChanged: {error}"
-                )))
-                .await;
-            return;
-        }
-    };
-    let mut config_signals = match proxy.receive_signal("ConfigChanged").await {
-        Ok(signals) => signals,
-        Err(error) => {
-            let _ = updates
-                .send(Update::Error(format!(
-                    "failed to subscribe to ConfigChanged: {error}"
-                )))
-                .await;
-            return;
-        }
-    };
+    // The proxy holds its own connection handle, so the binding itself is
+    // unused after setup.
+    let (_connection, proxy, mut state_signals, mut config_signals) =
+        retry_until_connected(&updates, RECONNECT_INTERVAL, || async {
+            let connection = zbus::Connection::system()
+                .await
+                .map_err(|error| format!("failed to connect to the system bus: {error}"))?;
+            let proxy = zbus::Proxy::new(&connection, BUS_NAME, OBJECT_PATH, INTERFACE_NAME)
+                .await
+                .map_err(|error| format!("the omafanctrl daemon is not available: {error}"))?;
+            let state_signals = proxy
+                .receive_signal("StateChanged")
+                .await
+                .map_err(|error| format!("failed to subscribe to StateChanged: {error}"))?;
+            let config_signals = proxy
+                .receive_signal("ConfigChanged")
+                .await
+                .map_err(|error| format!("failed to subscribe to ConfigChanged: {error}"))?;
+            Ok::<_, String>((connection, proxy, state_signals, config_signals))
+        })
+        .await;
 
     refresh_state(&proxy, &updates).await;
     refresh_config(&proxy, &updates).await;
@@ -218,4 +234,43 @@ async fn apply(proxy: &zbus::Proxy<'_>, command: Command) -> Result<(), String> 
         Command::SetConfig(contents) => proxy.call::<_, _, ()>("SetConfig", &(contents,)).await,
     };
     result.map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[tokio::test]
+    async fn retry_reports_the_first_failure_only_and_recovers() {
+        let (updates, rx) = async_channel::unbounded();
+        let attempts = Arc::new(AtomicU32::new(0));
+        let counter = attempts.clone();
+
+        // Two failing attempts, then success: the worker must recover instead
+        // of dying on the initial failure.
+        let session = retry_until_connected(&updates, Duration::from_millis(1), move || {
+            let attempt = counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt < 2 {
+                    Err(format!("attempt {attempt} failed"))
+                } else {
+                    Ok(attempt)
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(session, 2);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        // Exactly one error update, carrying the first failure — the error
+        // page must not be spammed while retrying.
+        let first = rx.try_recv().unwrap();
+        assert!(
+            matches!(&first, Update::Error(message) if message.contains("attempt 0 failed")),
+            "unexpected update: {first:?}"
+        );
+        assert!(rx.try_recv().is_err());
+    }
 }
