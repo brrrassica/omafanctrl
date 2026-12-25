@@ -118,7 +118,10 @@ async fn main() -> Result<()> {
     let mut loop_task = tokio::spawn(async move { daemon.run(interval, shutdown_rx).await });
 
     tokio::select! {
-        _ = shutdown_signal() => {
+        result = shutdown_signal() => {
+            // Signal-handler installation failures are reported through
+            // `main`'s `Result` instead of panicking inside the future.
+            result.context("failed to install the shutdown signal handlers")?;
             tracing::info!("shutting down");
             let _ = shutdown_tx.send(true);
         }
@@ -211,26 +214,31 @@ async fn forward_signals(
 }
 
 /// Resolve when the process receives `SIGINT` or `SIGTERM`.
-async fn shutdown_signal() {
+///
+/// Signal-handler installation failures are returned as errors so `main`
+/// can report them instead of panicking (the shutdown watchdog is the
+/// safety net for the EC, per `plans/architecture.md` ADR-007).
+async fn shutdown_signal() -> Result<()> {
     let ctrl_c = async {
         tokio::signal::ctrl_c()
             .await
-            .expect("failed to install the Ctrl+C handler");
+            .context("failed to install the Ctrl+C handler")
     };
 
     #[cfg(unix)]
     let terminate = async {
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-            .expect("failed to install the SIGTERM handler")
+            .context("failed to install the SIGTERM handler")?
             .recv()
             .await;
+        Ok(())
     };
 
     #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
+    let terminate: std::future::Future<Output = Result<()>> = std::future::pending();
 
     tokio::select! {
-        _ = ctrl_c => {}
-        _ = terminate => {}
+        result = ctrl_c => result,
+        result = terminate => result,
     }
 }
