@@ -9,6 +9,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **GUI thread-spawn failure no longer crashes the app.** If the background
+  D-Bus worker thread cannot be spawned (resource exhaustion), `spawn` now
+  reports it through the update channel like the other startup failures
+  instead of panicking during activation.
+  ([#150](https://github.com/brrrassica/omafanctrl/issues/150))
+- **GUI commands are no longer dropped silently when the worker has exited.**
+  `ClientHandle::send` reports a closed command channel as a
+  "daemon connection lost" toast instead of discarding the user's action, so
+  set-mode, manual-level, hysteresis, and config operations never appear to
+  succeed when the background client is gone.
+  ([#147](https://github.com/brrrassica/omafanctrl/issues/147))
+- **Daemon signal-handler installation failures are reported, not panicked.**
+  `shutdown_signal` propagates Ctrl+C/SIGTERM handler installation errors to
+  `main`'s `Result`, so a failing install (fd/rlimit exhaustion) exits with a
+  proper error report and the watchdog cleanup instead of a panic backtrace.
+  ([#149](https://github.com/brrrassica/omafanctrl/issues/149))
 - **Transient EC write failures are retried instead of aborting the daemon.**
   A single failed EC write/handshake in a control iteration no longer exits
   the daemon process: like `RateLimited` backpressure, the failure is logged

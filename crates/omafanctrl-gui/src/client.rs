@@ -37,7 +37,9 @@ pub enum Update {
     /// The daemon could not be reached at all (bus, proxy, signal
     /// subscription, or state/config poll failures).
     Unavailable(String),
-    /// An operation failed while the daemon is otherwise reachable.
+    /// An operation failed. Sent for daemon-side errors (denied, busy,
+    /// malformed signal) and for commands that could not be delivered
+    /// because the background client has exited.
     Error(String),
 }
 
@@ -48,12 +50,21 @@ pub struct ClientHandle {
     pub updates: Receiver<Update>,
     /// Commands to the daemon.
     pub commands: Sender<Command>,
+    /// Clone of the update sender, used to report failed sends to the UI.
+    update_tx: Sender<Update>,
 }
 
 impl ClientHandle {
-    /// Queue a command, ignoring a closed channel.
+    /// Queue a command, reporting a lost daemon connection to the UI.
     pub fn send(&self, command: Command) {
-        let _ = self.commands.try_send(command);
+        // An unbounded channel only fails to send when the background worker
+        // has exited and dropped its receiver; surface that instead of
+        // silently dropping the user's action.
+        if self.commands.try_send(command).is_err() {
+            let _ = self.update_tx.try_send(Update::Error(
+                "daemon connection lost; action not applied".into(),
+            ));
+        }
     }
 }
 
@@ -61,7 +72,10 @@ impl ClientHandle {
 pub fn spawn() -> ClientHandle {
     let (update_tx, update_rx) = async_channel::unbounded();
     let (command_tx, command_rx) = async_channel::unbounded();
-    std::thread::Builder::new()
+    // The closure takes ownership of the sender, so keep a clone for
+    // reporting a spawn failure below.
+    let thread_update_tx = update_tx.clone();
+    let spawn_result = std::thread::Builder::new()
         .name("omafanctrl-dbus".to_string())
         .spawn(move || {
             let runtime = match tokio::runtime::Builder::new_current_thread()
@@ -70,18 +84,26 @@ pub fn spawn() -> ClientHandle {
             {
                 Ok(runtime) => runtime,
                 Err(error) => {
-                    let _ = update_tx.send_blocking(Update::Unavailable(format!(
+                    let _ = thread_update_tx.send_blocking(Update::Unavailable(format!(
                         "failed to start the async runtime: {error}"
                     )));
                     return;
                 }
             };
-            runtime.block_on(run(update_tx, command_rx));
-        })
-        .expect("failed to spawn the D-Bus client thread");
+            runtime.block_on(run(thread_update_tx, command_rx));
+        });
+    // The surrounding startup failures surface through the update channel
+    // instead of panicking; thread spawn failure is the same class of error
+    // (the client can never start), so report it the same way.
+    if let Err(error) = spawn_result {
+        let _ = update_tx.send_blocking(Update::Unavailable(format!(
+            "failed to spawn the D-Bus client thread: {error}"
+        )));
+    }
     ClientHandle {
         updates: update_rx,
         commands: command_tx,
+        update_tx: update_tx.clone(),
     }
 }
 
