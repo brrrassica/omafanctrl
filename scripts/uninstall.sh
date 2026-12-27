@@ -189,9 +189,12 @@ remove_hyprland_bindings() {
   fi
 
   local block="$DATA_DIR/hyprland/bindings.lua"
-  local tmp; tmp="$(mktemp)"
+  # Scratch file next to the target so the commit below is an atomic
+  # same-directory rename; the RETURN trap removes it however we exit.
+  local tmp; tmp="$(mktemp "${bindings%/*}/.bindings.lua.tmp.XXXXXX")"
+  trap 'rm -f "$tmp"' RETURN
   if [[ -f "$block" ]]; then
-    awk -v blockfile="$block" '
+    if ! awk -v blockfile="$block" '
       BEGIN {
         n = 0
         while ((getline l < blockfile) > 0) { blk[++n] = l }
@@ -212,18 +215,21 @@ remove_hyprland_bindings() {
           print tgt[i]
         }
       }
-    ' "$bindings" > "$tmp"
+    ' "$bindings" > "$tmp"; then
+      warn "could not filter $bindings; leaving the file unchanged"
+      return 1
+    fi
   else
     grep -v 'omafanctrl' "$bindings" > "$tmp" || true
   fi
 
   if cmp -s "$bindings" "$tmp"; then
-    rm -f "$tmp"
     ok "no omafanctrl Hyprland bindings to remove"
   else
-    cat "$tmp" > "$bindings"
-    rm -f "$tmp"
-    chown "$TARGET_USER:$TARGET_USER" "$bindings" 2>/dev/null || true
+    # Take ownership and mode on the scratch file, then swap it in atomically.
+    chown --reference="$bindings" "$tmp" 2>/dev/null || true
+    chmod --reference="$bindings" "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$bindings"
     ok "removed the omafanctrl Hyprland bindings"
   fi
 }
@@ -240,9 +246,12 @@ remove_shell_module() {
     return 0
   fi
 
-  local tmp; tmp="$(mktemp)"
+  # Scratch file next to the target so the commit below is an atomic
+  # same-directory rename; the RETURN trap removes it however we exit.
+  local tmp; tmp="$(mktemp "${shell_json%/*}/.shell.json.tmp.XXXXXX")"
+  trap 'rm -f "$tmp"' RETURN
   if command -v jq >/dev/null 2>&1; then
-    jq '
+    if ! jq '
       def object_or_empty: if type == "object" then . else {} end;
       def array_or_empty: if type == "array" then . else [] end;
       def entry_id: if type == "object" then (.id // "") else tostring end;
@@ -253,9 +262,12 @@ remove_shell_module() {
       | .bar.layout.left = ((.bar.layout.left | array_or_empty) | without)
       | .bar.layout.center = ((.bar.layout.center | array_or_empty) | without)
       | .bar.layout.right = ((.bar.layout.right | array_or_empty) | without)
-    ' "$shell_json" > "$tmp"
+    ' "$shell_json" > "$tmp"; then
+      warn "could not edit $shell_json with jq; leaving the file unchanged"
+      return 1
+    fi
   elif command -v python3 >/dev/null 2>&1; then
-    python3 - "$shell_json" > "$tmp" <<'PY'
+    if ! python3 - "$shell_json" > "$tmp" <<'PY'
 import json
 import sys
 
@@ -283,15 +295,19 @@ for key in ("left", "center", "right"):
 json.dump(data, sys.stdout, indent=2, sort_keys=True)
 sys.stdout.write("\n")
 PY
+    then
+      warn "could not edit $shell_json with python3; leaving the file unchanged"
+      return 1
+    fi
   else
     warn "jq or python3 is required to edit $shell_json; remove the omafanctrl entry manually"
-    rm -f "$tmp"
     return 0
   fi
 
-  cat "$tmp" > "$shell_json"
-  rm -f "$tmp"
-  chown "$TARGET_USER:$TARGET_USER" "$shell_json" 2>/dev/null || true
+  # Take ownership and mode on the scratch file, then swap it in atomically.
+  chown --reference="$shell_json" "$tmp" 2>/dev/null || true
+  chmod --reference="$shell_json" "$tmp" 2>/dev/null || true
+  mv -f "$tmp" "$shell_json"
   ok "removed the omafanctrl bar module"
 }
 

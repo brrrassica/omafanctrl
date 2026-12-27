@@ -687,8 +687,8 @@ impl<B: EcBackend> Daemon<B> {
 /// Write `contents` to `path` via a temporary file and an atomic rename.
 ///
 /// The daemon loop is the single writer, so a per-process temporary name is
-/// sufficient. A failed rename removes the temporary file rather than leaving
-/// it behind.
+/// sufficient. A failed write or rename removes the temporary file rather
+/// than leaving it behind.
 fn write_config_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
     let file_name = path.file_name().ok_or_else(|| {
         std::io::Error::new(
@@ -701,7 +701,10 @@ fn write_config_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
     temp_name.push(format!(".tmp.{}", std::process::id()));
     let temp_path = path.with_file_name(temp_name);
 
-    std::fs::write(&temp_path, contents)?;
+    if let Err(error) = std::fs::write(&temp_path, contents) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(error);
+    }
     // Preserve the permission bits of the file being replaced. `rename`
     // swaps the inode, so without this an administrator's `chmod 600` (or a
     // group-writable setup) is silently replaced by umask defaults on the
@@ -922,6 +925,37 @@ mod tests {
         );
 
         std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn atomic_write_failure_removes_temporary_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let path = temp_path("write-failure");
+        // A read-only leftover temporary file makes the write fail with the
+        // temporary path already in place, as an ENOSPC or a mid-write
+        // permission change would on a real system.
+        let leftover = path.with_file_name(format!(
+            ".{}.tmp.{}",
+            path.file_name().unwrap().to_string_lossy(),
+            std::process::id()
+        ));
+        std::fs::write(&leftover, "stale").unwrap();
+        std::fs::set_permissions(&leftover, std::fs::Permissions::from_mode(0o400)).unwrap();
+        if std::fs::write(&leftover, "x").is_ok() {
+            // Privileged tests can write to a read-only file, so the failure
+            // scenario cannot be exercised; leave nothing behind.
+            std::fs::remove_file(&leftover).ok();
+            return;
+        }
+
+        assert!(write_config_atomic(&path, "Active=1\n").is_err());
+        assert!(
+            !leftover.exists(),
+            "a failed write must not leave the temporary file behind"
+        );
+
+        std::fs::remove_file(&leftover).ok();
     }
 
     #[test]
