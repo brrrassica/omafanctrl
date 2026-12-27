@@ -96,7 +96,7 @@ jobs:
           ( cd build && zip -r -q "../omafanctrl.zip" "omafanctrl-$version" )
 
       - name: Upload omafanctrl.zip
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: omafanctrl.zip
           path: omafanctrl.zip
