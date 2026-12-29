@@ -146,14 +146,24 @@ fn nearest_index(levels: &[SmartLevel], temperature: f64) -> Option<usize> {
 }
 
 /// The inclusive range a threshold at `index` may take while staying strictly
-/// between its neighbours.
+/// between its neighbours and satisfying its own hysteresis constraints.
+///
+/// `Config::validate` rejects a threshold at or below its downward hysteresis
+/// and one whose upward hysteresis would saturate past the sensor ceiling, so
+/// both are intersected here: 0 °C can never be valid (any `hyst_down >= 0`
+/// rejects it), and `temperature + hyst_up` must stay within `TEMP_MAX_C`.
 fn temperature_bounds(levels: &[SmartLevel], index: usize) -> (u8, u8) {
+    let current = &levels[index];
+    let hysteresis_minimum = current.hyst_down.saturating_add(1).max(1);
+    let hysteresis_maximum = TEMP_MAX_C.saturating_sub(current.hyst_up);
     let minimum = index
         .checked_sub(1)
-        .map_or(0, |previous| levels[previous].temperature.saturating_add(1));
+        .map_or(0, |previous| levels[previous].temperature.saturating_add(1))
+        .max(hysteresis_minimum);
     let maximum = levels
         .get(index + 1)
-        .map_or(TEMP_MAX_C, |next| next.temperature.saturating_sub(1));
+        .map_or(TEMP_MAX_C, |next| next.temperature.saturating_sub(1))
+        .min(hysteresis_maximum);
     (minimum, maximum.max(minimum))
 }
 
@@ -161,9 +171,9 @@ fn temperature_bounds(levels: &[SmartLevel], index: usize) -> (u8, u8) {
 ///
 /// The index is captured when the drag starts, so the grabbed handle keeps
 /// moving even when the cursor gets nearer to a different threshold. The
-/// temperature is clamped strictly between its neighbours and the fan level
-/// between theirs, so a drag can never create a configuration that
-/// `Config::validate` rejects.
+/// temperature is clamped strictly between its neighbours, within its own
+/// hysteresis constraints, and the fan level between theirs, so a drag can
+/// never create a configuration that `Config::validate` rejects.
 fn move_level_at(levels: &mut [SmartLevel], index: usize, temperature: f64, fan_level: u8) -> bool {
     if index >= levels.len() {
         return false;
@@ -236,6 +246,7 @@ fn level_to_y(level: u8, height: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use omafanctrl_core::config::Config;
 
     #[test]
     fn maps_coordinates_to_values() {
@@ -325,5 +336,76 @@ mod tests {
                 .windows(2)
                 .all(|pair| pair[0].temperature < pair[1].temperature)
         );
+    }
+
+    #[test]
+    fn dragging_respects_hysteresis_bounds() {
+        let mut levels = vec![
+            SmartLevel {
+                temperature: 50,
+                fan_level: 1,
+                hyst_up: 0,
+                hyst_down: 45,
+            },
+            SmartLevel {
+                temperature: 70,
+                fan_level: 2,
+                hyst_up: 5,
+                hyst_down: 0,
+            },
+        ];
+
+        // Dragging the first point (hyst_down 45) towards its 10 °C neighbour
+        // must stop where `hyst_down < temperature` still holds.
+        assert!(move_level_at(&mut levels, 0, 20.0, 1));
+        assert_eq!(levels[0].temperature, 46);
+
+        // Dragging the last point (hyst_up 5) fully right must stop below the
+        // ceiling so `temperature + hyst_up` stays within `TEMP_MAX_C`.
+        assert!(move_level_at(&mut levels, 1, f64::from(TEMP_MAX_C), 2));
+        assert_eq!(levels[1].temperature, TEMP_MAX_C - 5);
+
+        // A first point with no hysteresis can no longer be dragged to 0 °C:
+        // `Config::validate` rejects every level at temperature 0.
+        let mut levels = vec![level(40, 1), level(70, 3)];
+        assert!(move_level_at(&mut levels, 0, 0.0, 1));
+        assert_eq!(levels[0].temperature, 1);
+    }
+
+    #[test]
+    fn drags_stay_within_what_config_validate_accepts() {
+        // Drag every point to both of its clamped extremes: each reachable
+        // position must still be a configuration the daemon accepts.
+        let mut levels = vec![
+            SmartLevel {
+                temperature: 50,
+                fan_level: 1,
+                hyst_up: 0,
+                hyst_down: 45,
+            },
+            SmartLevel {
+                temperature: 70,
+                fan_level: 3,
+                hyst_up: 5,
+                hyst_down: 10,
+            },
+        ];
+        for index in 0..levels.len() {
+            for temperature in [0.0, f64::from(TEMP_MAX_C)] {
+                let mut dragged = levels.clone();
+                assert!(move_level_at(&mut dragged, index, temperature, 1));
+                let mut config = Config::default();
+                config.smart_modes[0].levels = dragged;
+                assert!(
+                    config.validate().is_ok(),
+                    "dragging point {index} to {temperature} °C must stay valid"
+                );
+            }
+        }
+        levels[0].temperature = 46;
+        levels[1].temperature = TEMP_MAX_C - 5;
+        let mut config = Config::default();
+        config.smart_modes[0].levels = levels;
+        assert!(config.validate().is_ok());
     }
 }
