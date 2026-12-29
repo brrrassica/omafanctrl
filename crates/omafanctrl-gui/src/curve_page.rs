@@ -171,10 +171,8 @@ impl CurvePage {
                             // constraints; otherwise `Config::validate`
                             // rejects the edit and the next refresh silently
                             // restores the old value.
-                            let hysteresis_minimum = mode.levels[index]
-                                .hyst_down
-                                .saturating_add(1)
-                                .max(1);
+                            let hysteresis_minimum =
+                                mode.levels[index].hyst_down.saturating_add(1).max(1);
                             let hysteresis_maximum =
                                 TEMP_MAX_C.saturating_sub(mode.levels[index].hyst_up);
                             let minimum = index.checked_sub(1).map_or(0, |previous| {
