@@ -146,8 +146,10 @@ impl CurvePage {
             self.levels_group.remove(&row);
         }
         for (index, level) in levels.iter().enumerate() {
+            // 0 °C is never a valid threshold: `Config::validate` rejects any
+            // level whose downward hysteresis is at or above its temperature.
             let adjustment =
-                gtk::Adjustment::new(f64::from(level.temperature), 0.0, 127.0, 1.0, 5.0, 0.0);
+                gtk::Adjustment::new(f64::from(level.temperature), 1.0, 127.0, 1.0, 5.0, 0.0);
             let row = adw::SpinRow::new(Some(&adjustment), 1.0, 0);
             row.set_title(&format!("Level {} temperature", index + 1));
             row.set_subtitle(&format!("fan level {}", level.fan_level));
@@ -164,16 +166,26 @@ impl CurvePage {
                     if let Some(mode) = config.smart_modes.iter_mut().find(|mode| mode.slot == slot)
                     {
                         if index < mode.levels.len() {
-                            // Keep the threshold strictly between its neighbours;
-                            // otherwise `Config::validate` rejects the edit and the
-                            // next refresh silently restores the old value.
+                            // Keep the threshold strictly between its
+                            // neighbours and within its own hysteresis
+                            // constraints; otherwise `Config::validate`
+                            // rejects the edit and the next refresh silently
+                            // restores the old value.
+                            let hysteresis_minimum = mode.levels[index]
+                                .hyst_down
+                                .saturating_add(1)
+                                .max(1);
+                            let hysteresis_maximum =
+                                TEMP_MAX_C.saturating_sub(mode.levels[index].hyst_up);
                             let minimum = index.checked_sub(1).map_or(0, |previous| {
                                 mode.levels[previous].temperature.saturating_add(1)
                             });
+                            let minimum = minimum.max(hysteresis_minimum);
                             let maximum = mode
                                 .levels
                                 .get(index + 1)
-                                .map_or(TEMP_MAX_C, |next| next.temperature.saturating_sub(1));
+                                .map_or(TEMP_MAX_C, |next| next.temperature.saturating_sub(1))
+                                .min(hysteresis_maximum);
                             let maximum = maximum.max(minimum);
                             let temperature =
                                 (row.value().round().clamp(0.0, f64::from(TEMP_MAX_C)) as u8)
